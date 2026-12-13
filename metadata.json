@@ -1,0 +1,6 @@
+{
+  "name": "Orby",
+  "description": "Orby - Robô virtual inteligente com 56 expressões neon, controle por voz contínuo, visão por câmera e sons táteis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
