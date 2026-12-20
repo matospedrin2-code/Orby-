@@ -8,17 +8,29 @@ import com.example.model.AssistantPersona
 import com.example.model.RobotEmotion
 import com.example.ui.hud.SearchSummaryData
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 private const val TAG = "GeminiBotService"
+private const val PRIMARY_TIMEOUT_MS = 18_000L
+private const val FALLBACK_TIMEOUT_MS = 22_000L
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
 
 data class GeminiActionDirective(
     val type: String,
@@ -146,11 +158,14 @@ Só adicione a tag se o usuário pedir uma dessas ações.
 
     private val primaryChatModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = "gemini-4-hydrogen",
             generationConfig = generationConfig {
                 temperature = 0.7f
                 topP = 0.95f
                 maxOutputTokens = 450
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
             },
             systemInstruction = chatSystemInstruction
         )
@@ -163,6 +178,9 @@ Só adicione a tag se o usuário pedir uma dessas ações.
                 temperature = 0.7f
                 topP = 0.95f
                 maxOutputTokens = 400
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
             },
             systemInstruction = chatSystemInstruction
         )
@@ -170,10 +188,27 @@ Só adicione a tag se o usuário pedir uma dessas ações.
 
     private val summaryModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = "gemini-4-hydrogen",
             generationConfig = generationConfig {
                 temperature = 0.5f
                 maxOutputTokens = 360
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
+            },
+            systemInstruction = summarySystemInstruction
+        )
+    }
+
+    private val fallbackSummaryModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = generationConfig {
+                temperature = 0.5f
+                maxOutputTokens = 340
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
             },
             systemInstruction = summarySystemInstruction
         )
@@ -181,10 +216,27 @@ Só adicione a tag se o usuário pedir uma dessas ações.
 
     private val visionModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = "gemini-4-hydrogen",
             generationConfig = generationConfig {
                 temperature = 0.6f
                 maxOutputTokens = 280
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
+            },
+            systemInstruction = visionSystemInstruction
+        )
+    }
+
+    private val fallbackVisionModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = generationConfig {
+                temperature = 0.6f
+                maxOutputTokens = 260
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
             },
             systemInstruction = visionSystemInstruction
         )
@@ -192,11 +244,14 @@ Só adicione a tag se o usuário pedir uma dessas ações.
 
     private val auroraChatModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = "gemini-4-hydrogen",
             generationConfig = generationConfig {
                 temperature = 0.7f
                 topP = 0.95f
                 maxOutputTokens = 700
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
             },
             systemInstruction = auroraChatSystemInstruction
         )
@@ -209,6 +264,9 @@ Só adicione a tag se o usuário pedir uma dessas ações.
                 temperature = 0.7f
                 topP = 0.95f
                 maxOutputTokens = 650
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
             },
             systemInstruction = auroraChatSystemInstruction
         )
@@ -216,10 +274,13 @@ Só adicione a tag se o usuário pedir uma dessas ações.
 
     private val auroraSummaryModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = "gemini-4-hydrogen",
             generationConfig = generationConfig {
                 temperature = 0.55f
                 maxOutputTokens = 480
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
             },
             systemInstruction = auroraSummarySystemInstruction
         )
@@ -227,10 +288,13 @@ Só adicione a tag se o usuário pedir uma dessas ações.
 
     private val auroraVisionModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = "gemini-4-hydrogen",
             generationConfig = generationConfig {
                 temperature = 0.6f
                 maxOutputTokens = 320
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
             },
             systemInstruction = auroraVisionSystemInstruction
         )
@@ -238,10 +302,26 @@ Só adicione a tag se o usuário pedir uma dessas ações.
 
     private val jarvisSecurityModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = "gemini-3.5-flash-lite",
             generationConfig = generationConfig {
                 temperature = 0.4f
-                maxOutputTokens = 240
+                maxOutputTokens = 220
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            }
+        )
+    }
+
+    private val jarvisFallbackSecurityModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-4-hydrogen",
+            generationConfig = generationConfig {
+                temperature = 0.4f
+                maxOutputTokens = 220
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
             }
         )
     }
@@ -262,7 +342,8 @@ Só adicione a tag se o usuário pedir uma dessas ações.
         memoryHints: Map<String, String> = emptyMap(),
         webSearchContext: String = "",
         persona: AssistantPersona = AssistantPersona.ORBY,
-        deviceAndEnvironmentContext: String = ""
+        deviceAndEnvironmentContext: String = "",
+        onPartialText: ((String) -> Unit)? = null
     ): Result<GeminiSmartResponse> = withContext(Dispatchers.IO) {
         try {
             val historySnapshot: List<Content> = synchronized(conversationHistory) {
@@ -276,7 +357,7 @@ Só adicione a tag se o usuário pedir uma dessas ações.
 
             val personaPromptHint = when (persona) {
                 AssistantPersona.ORBY -> "Identidade ativa: ORBY (robô companheiro carismático, curioso, brincalhão e inteligente)."
-                AssistantPersona.NEXUS -> "Identidade ativa: NEXUS (núcleo tático avançado estilo JARVIS, analítico, preciso, estratégico e focado em eficiência e telemetria)."
+                AssistantPersona.NEXUS -> "Identidade ativa: NEXUS (núcleo tático avançado, analítico, preciso, estratégico e focado em eficiência e telemetria)."
                 AssistantPersona.AURORA -> "Identidade ativa: AURORA (precisão prática, maturidade analítica, leveza genuína, curiosidade sincera, humor sutil e gentil; module a profundidade conforme o pedido — rápida no prático, calma e analítica em decisões maiores, curiosa e pé no chão em criações e reflexões)."
             }
 
@@ -298,37 +379,33 @@ Só adicione a tag se o usuário pedir uma dessas ações.
             val activePrimaryModel = if (persona == AssistantPersona.AURORA) auroraChatModel else primaryChatModel
             val activeFallbackModel = if (persona == AssistantPersona.AURORA) auroraFallbackChatModel else fallbackChatModel
 
-            val rawText = try {
-                withTimeout(60_000L) {
-                    val chat = activePrimaryModel.startChat(history = historySnapshot)
-                    chat.sendMessage(contextualPrompt).text
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (primaryErr: Exception) {
-                Log.w(
-                    TAG,
-                    "Modelo primário falhou (${primaryErr.javaClass.simpleName}: ${primaryErr.message}, cause=${primaryErr.cause})",
-                    primaryErr
-                )
-                if (isNonRecoverableConfigOrAuthError(primaryErr)) {
-                    throw primaryErr
-                }
-                try {
-                    withTimeout(45_000L) {
-                        val chat = activeFallbackModel.startChat(history = historySnapshot)
-                        chat.sendMessage(contextualPrompt).text
+            suspend fun streamChatWithModel(model: GenerativeModel): String {
+                val chat = model.startChat(history = historySnapshot)
+                val acc = StringBuilder()
+                chat.sendMessageStream(contextualPrompt).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        acc.append(delta)
+                        if (onPartialText != null) {
+                            val partialClean = cleanMarkdownForSpeech(
+                                acc.toString().substringBefore("[ACAO:")
+                            )
+                            if (partialClean.isNotBlank()) {
+                                onPartialText(partialClean)
+                            }
+                        }
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (fallbackErr: Exception) {
-                    Log.e(
-                        TAG,
-                        "Modelo fallback também falhou (${fallbackErr.javaClass.simpleName}: ${fallbackErr.message}, cause=${fallbackErr.cause})",
-                        fallbackErr
-                    )
-                    throw fallbackErr
                 }
+                return acc.toString()
+            }
+
+            val rawText = runWithModelFailover(
+                primary = activePrimaryModel,
+                fallback = activeFallbackModel,
+                primaryTimeoutMs = PRIMARY_TIMEOUT_MS,
+                fallbackTimeoutMs = FALLBACK_TIMEOUT_MS
+            ) { model ->
+                streamChatWithModel(model)
             }
 
             if (rawText.isNullOrBlank()) {
@@ -364,27 +441,36 @@ Só adicione a tag se o usuário pedir uma dessas ações.
     }
 
     /**
-     * Consulta pontual estilo J.A.R.V.I.S. utilizando Firebase AI Logic (Gemini Flash no nível gratuito).
+     * Consulta pontual de segurança utilizando Firebase AI Logic (Gemini ultra-rápido no nível gratuito).
      * Chamada exclusivamente após confirmação facial local ou mediante comando explícito com acesso desbloqueado,
      * sem envio de fluxo contínuo de vídeo para a API.
      */
     suspend fun queryJarvisAssistant(
         message: String,
-        userName: String
+        userName: String,
+        assistantName: String = "Orby"
     ): Result<String> = withContext(Dispatchers.IO) {
         val cleanName = userName.trim().ifBlank { "Senhor" }
+        val cleanAssistant = assistantName.trim().ifBlank { "Orby" }
         val prompt = buildString {
-            append("Instrução de sistema: Você é o J.A.R.V.I.S., assistente pessoal do ")
+            append("Instrução de sistema: Você é ")
+            append(cleanAssistant)
+            append(", assistente pessoal do ")
             append(cleanName)
             append(". Responda de forma curta, direta e prestativa em português do Brasil, sem usar markdown ou asteriscos.\n")
             append("Solicitação: ")
             append(message)
         }
         try {
-            val raw = withTimeout(45_000L) {
-                jarvisSecurityModel.generateContent(prompt).text
+            val raw = runWithModelFailover(
+                primary = jarvisSecurityModel,
+                fallback = jarvisFallbackSecurityModel,
+                primaryTimeoutMs = 12_000L,
+                fallbackTimeoutMs = 18_000L
+            ) { model ->
+                model.generateContent(prompt).text.orEmpty()
             }
-            if (raw.isNullOrBlank()) {
+            if (raw.isBlank()) {
                 Result.failure(IllegalStateException("Resposta vazia do Gemini Flash."))
             } else {
                 Result.success(cleanMarkdownForSpeech(raw))
@@ -392,19 +478,20 @@ Só adicione a tag se o usuário pedir uma dessas ações.
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Erro na consulta J.A.R.V.I.S. (cause=${e.cause})", e)
+            Log.e(TAG, "Erro na consulta facial ($cleanAssistant) (cause=${e.cause})", e)
             Result.failure(e)
         }
     }
 
     /**
-     * Utiliza o Gemini 3.8 Flash para gerar um resumo estruturado de alto nível no visor HUD lateral.
+     * Utiliza Gemini 4 Hydrogen + fallback ultra-rápido em streaming para gerar resumo estruturado no visor HUD.
      */
     suspend fun generateDeepSearchSummary(
         query: String,
         persona: AssistantPersona = AssistantPersona.ORBY,
         webSearchContext: String = "",
-        fallbackWebResults: List<WebSearchResultItem> = emptyList()
+        fallbackWebResults: List<WebSearchResultItem> = emptyList(),
+        onPartialSummary: ((String) -> Unit)? = null
     ): SearchSummaryData = withContext(Dispatchers.IO) {
         val activeSummaryModel = if (persona == AssistantPersona.AURORA) auroraSummaryModel else summaryModel
         val prompt = buildString {
@@ -417,10 +504,23 @@ Só adicione a tag se o usuário pedir uma dessas ações.
             }
         }
         try {
-            val text = withTimeout(45_000L) {
-                activeSummaryModel.generateContent(prompt).text
+            val text = runWithModelFailover(
+                primary = activeSummaryModel,
+                fallback = fallbackSummaryModel,
+                primaryTimeoutMs = 16_000L,
+                fallbackTimeoutMs = 20_000L
+            ) { model ->
+                val acc = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        acc.append(delta)
+                        onPartialSummary?.invoke(cleanMarkdownForSpeech(acc.toString()))
+                    }
+                }
+                acc.toString()
             }
-            if (!text.isNullOrBlank()) {
+            if (text.isNotBlank()) {
                 val clean = cleanMarkdownForSpeech(text)
                 return@withContext SearchSummaryData(
                     query = query.replaceFirstChar { it.uppercase() },
@@ -428,7 +528,7 @@ Só adicione a tag se o usuário pedir uma dessas ações.
                     vantagens = if (fallbackWebResults.isNotEmpty()) {
                         "Síntese em tempo real com ${fallbackWebResults.size} fontes da web."
                     } else {
-                        "Análise inteligente pelo Gemini 3.8 Flash."
+                        "Análise inteligente em tempo real."
                     },
                     desvantagens = "",
                     conclusao = fallbackWebResults.firstOrNull()?.let { "Fonte principal: ${it.source}" }
@@ -463,6 +563,47 @@ Só adicione a tag se o usuário pedir uma dessas ações.
             desvantagens = "",
             conclusao = "Tente reformular a pergunta ou verifique a internet."
         )
+    }
+
+    private suspend fun <T> runWithModelFailover(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(primaryTimeoutMs) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Modelo primário atingiu timeout (${primaryTimeoutMs}ms); alternando para flash-lite", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (primaryErr: Exception) {
+            Log.w(
+                TAG,
+                "Modelo primário falhou (${primaryErr.javaClass.simpleName}: ${primaryErr.message})",
+                primaryErr
+            )
+            if (isNonRecoverableConfigOrAuthError(primaryErr) || !isTransientAiFailure(primaryErr)) {
+                throw primaryErr
+            }
+        }
+        return withTimeout(fallbackTimeoutMs) { block(fallback) }
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                listOf("unavailable", "overloaded", "high demand", "resource exhausted", "quota", "rate limit", "deadline")
+                    .any { it in message }
+        }
+        return true
     }
 
     private fun isNonRecoverableConfigOrAuthError(err: Throwable): Boolean {
@@ -535,16 +676,20 @@ Só adicione a tag se o usuário pedir uma dessas ações.
             }
 
             val activeVisionModel = if (persona == AssistantPersona.AURORA) auroraVisionModel else visionModel
-            val rawText = withTimeout(60_000L) {
-                activeVisionModel.generateContent(
-                    content {
-                        text(userText)
-                        image(resolvedBitmap)
-                    }
-                ).text
+            val contentInput = content {
+                text(userText)
+                image(resolvedBitmap)
+            }
+            val rawText = runWithModelFailover(
+                primary = activeVisionModel,
+                fallback = fallbackVisionModel,
+                primaryTimeoutMs = 18_000L,
+                fallbackTimeoutMs = 22_000L
+            ) { model ->
+                model.generateContent(contentInput).text.orEmpty()
             }
 
-            if (!rawText.isNullOrBlank()) {
+            if (rawText.isNotBlank()) {
                 val (spoken, directive) = extractActionDirective(rawText)
                 val cleanText = cleanMarkdownForSpeech(spoken)
                 val emotion = detectEmotionFromText(cleanText)

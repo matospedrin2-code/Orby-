@@ -131,8 +131,11 @@ import com.example.ui.components.ChargingEnergyOverlay
 import com.example.ui.components.JarvisFaceSecurityWindow
 import com.example.ui.components.LiquidGlassControlCenter
 import com.example.ui.components.MicroPastaOverlay
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.scaleOut
 import com.example.ui.components.OrbosAiOrb
-import com.example.ui.components.OrbosBootOverlay
+import com.example.ui.components.VorqenBootOverlay
 import com.example.ui.components.OrbosSetupWizardModal
 import com.example.ui.components.OrbosStartMenuModal
 import com.example.ui.components.OrbosStatusHeader
@@ -305,6 +308,7 @@ fun MainRobotScreen(viewModel: RobotViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshInstalledAppsAndLauncherStatus()
+                viewModel.checkInactivityOnResume()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -342,7 +346,13 @@ fun MainRobotScreen(viewModel: RobotViewModel) {
 
         // Fechar janelas internas, Menu Iniciar, HUD ou proteger tela inicial quando atuar como Launcher
         BackHandler(enabled = state.activeOrbosWindow != ActiveOrbosWindow.NONE) {
-            viewModel.closeOrbosWindow()
+            if (state.activeOrbosWindow == ActiveOrbosWindow.JARVIS_FACE_SECURITY &&
+                state.jarvisSecurityState.isManuallyLocked
+            ) {
+                // Bloqueado manualmente: só desbloqueia via reconhecimento facial
+            } else {
+                viewModel.closeOrbosWindow()
+            }
         }
         BackHandler(enabled = state.isStartMenuOpen) {
             viewModel.toggleStartMenu(false)
@@ -447,6 +457,38 @@ fun MainRobotScreen(viewModel: RobotViewModel) {
                     onOpenControlCenter = { viewModel.toggleControlCenter(true) },
                     onWeatherTap = { viewModel.refreshWeatherAndSpeak(true) }
                 )
+
+                if (state.jarvisSecurityState.isInactivityRestricted && !state.jarvisSecurityState.isManuallyLocked) {
+                    Row(
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(NeonAmber.copy(alpha = 0.14f))
+                            .border(1.dp, NeonAmber.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                            .clickable { viewModel.openOrbosWindow(ActiveOrbosWindow.JARVIS_FACE_SECURITY) }
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
+                            .testTag("inactivity_basic_mode_banner"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Modo Básico (24h+ sem uso) • Toque para confirmar rosto",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = NeonAmber,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            imageVector = Icons.Default.Face,
+                            contentDescription = "Confirmar rosto",
+                            tint = NeonAmber,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
 
                 if (isLandscape) {
                     // MODO HORIZONTAL (Paisagem): Coluna Esquerda = Rosto/Orbe | Coluna Direita = Resposta, Sugestões & Comando
@@ -901,10 +943,11 @@ fun MainRobotScreen(viewModel: RobotViewModel) {
             )
         }
 
-        // JANELA J.A.R.V.I.S. DE RECONHECIMENTO FACIAL LOCAL (SEM FLUXO NA NUVEM)
+        // JANELA DE RECONHECIMENTO FACIAL LOCAL (SEM FLUXO NA NUVEM)
         if (state.activeOrbosWindow == ActiveOrbosWindow.JARVIS_FACE_SECURITY) {
             JarvisFaceSecurityWindow(
                 securityState = state.jarvisSecurityState,
+                assistantName = state.activePersona.displayName,
                 accentColor = state.selectedColor,
                 onPickReferencePhoto = {
                     pickJarvisFacePhotoLauncher.launch(
@@ -929,6 +972,7 @@ fun MainRobotScreen(viewModel: RobotViewModel) {
                 installedApps = state.installedApps,
                 isLauncherModeEnabled = state.isLauncherModeEnabled,
                 isDefaultLauncher = state.isDefaultLauncher,
+                activeAssistantName = state.activePersona.displayName,
                 accentColor = state.selectedColor,
                 onOpenChatSearch = { viewModel.openOrbosWindow(ActiveOrbosWindow.CHAT_SEARCH) },
                 onOpenMusicPlayer = { viewModel.openOrbosWindow(ActiveOrbosWindow.MUSIC_PLAYER) },
@@ -984,18 +1028,17 @@ fun MainRobotScreen(viewModel: RobotViewModel) {
             )
         }
 
-        // ANIMAÇÃO DE ABERTURA / BOOT ORBOS + ORBY
+        // ANIMAÇÃO FLUIDA DE ABERTURA VORQEN
         AnimatedVisibility(
             visible = state.isBooting,
-            enter = fadeIn(),
-            exit = fadeOut()
+            enter = fadeIn(tween(220)),
+            exit = fadeOut(tween(520, easing = FastOutSlowInEasing)) +
+                scaleOut(targetScale = 1.05f, animationSpec = tween(520, easing = FastOutSlowInEasing))
         ) {
-            OrbosBootOverlay(
-                bootPhase = state.bootPhase,
-                bootStepText = state.bootStepText,
-                currentEmotion = state.currentEmotion,
+            VorqenBootOverlay(
+                activePersona = state.activePersona,
                 accentColor = state.selectedColor,
-                lookOffset = lookOffset,
+                onBootComplete = { viewModel.concluirBoot() },
                 onSkip = { viewModel.pularBoot() }
             )
         }
@@ -1824,7 +1867,7 @@ private fun LateralSettingsDrawer(
                             ) {
                                 Icon(Icons.Default.Face, contentDescription = null, tint = Color(0xFF00FF78), modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Face ID Local • J.A.R.V.I.S.", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                Text("Face ID Local • ${state.activePersona.displayName}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
                             }
                         }
                     }

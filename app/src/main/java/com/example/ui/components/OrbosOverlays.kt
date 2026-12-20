@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -8,6 +10,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,6 +20,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -67,6 +72,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -74,6 +80,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
@@ -82,15 +89,20 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
+import com.example.model.AssistantPersona
 import com.example.model.RobotEmotion
 import com.example.modules.InstalledAppInfo
 import com.example.ui.face.RobotFaceCanvas
@@ -108,145 +120,250 @@ import com.example.ui.theme.OrbosSky
 import com.example.ui.theme.SpaceGroteskFontFamily
 
 /**
- * Animação de Boot ORBOS + Orby (anel expansivo ORBOS + formação do rosto RoboEyes).
+ * Nova animação fluida de abertura Vorqen:
+ * Órbitas cinéticas em 60fps, revelação contínua do emblema Vorqen com varredura luminosa
+ * e transição orgânica para o assistente ativo.
  */
 @Composable
-fun OrbosBootOverlay(
-    bootPhase: Int,
-    bootStepText: String,
-    currentEmotion: RobotEmotion,
+fun VorqenBootOverlay(
+    activePersona: AssistantPersona,
     accentColor: Color,
-    lookOffset: Offset,
+    onBootComplete: () -> Unit,
     onSkip: () -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "orbosBootRing")
-    val ringScale by infiniteTransition.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 1.28f,
+    val masterProgress = remember { Animatable(0f) }
+
+    LaunchedEffect(Unit) {
+        masterProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 2750, easing = FastOutSlowInEasing)
+        )
+        onBootComplete()
+    }
+
+    val infiniteTransition = rememberInfiniteTransition(label = "vorqenFluidOrbit")
+    val outerOrbitSpin by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(2200, easing = LinearEasing),
+            animation = tween(5200, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "ringScale"
+        label = "outerOrbitSpin"
     )
-    val ringAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.8f,
+    val innerOrbitSpin by infiniteTransition.animateFloat(
+        initialValue = 360f,
         targetValue = 0f,
         animationSpec = infiniteRepeatable(
-            animation = tween(2200, easing = LinearEasing),
+            animation = tween(3600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "ringAlpha"
+        label = "innerOrbitSpin"
     )
-    val ringRot by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 180f,
+    val sweepFraction by infiniteTransition.animateFloat(
+        initialValue = -0.35f,
+        targetValue = 1.35f,
         animationSpec = infiniteRepeatable(
-            animation = tween(2200, easing = LinearEasing),
+            animation = tween(2200, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "ringRot"
+        label = "sweepFraction"
     )
+
+    val p = masterProgress.value
+    val haloReveal = (p / 0.45f).coerceIn(0f, 1f)
+    val logoAlpha = ((p - 0.14f) / 0.44f).coerceIn(0f, 1f)
+    val logoScale = 0.84f + 0.16f * ((p - 0.14f) / 0.56f).coerceIn(0f, 1f)
+    val statusReveal = ((p - 0.48f) / 0.36f).coerceIn(0f, 1f)
+    val barFill = ((p - 0.10f) / 0.85f).coerceIn(0f, 1f)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(OrbosDeepBg.copy(alpha = 0.96f))
+            .background(Color.Black)
             .testTag("boot_animation_overlay"),
         contentAlignment = Alignment.Center
     ) {
-        // Anel expansivo estilo ORBOS
-        Canvas(
-            modifier = Modifier
-                .size(260.dp)
-                .scale(ringScale)
-                .rotate(ringRot)
-        ) {
+        // Aura orbital cinética contínua
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val center = Offset(size.width / 2f, size.height * 0.46f)
+            val minSide = minOf(size.width, size.height)
+            val auraRadius = minSide * (0.28f + 0.34f * haloReveal)
             drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color(0xFF0055FF).copy(alpha = 0.24f * haloReveal),
+                        accentColor.copy(alpha = 0.12f * haloReveal),
+                        Color.Transparent
+                    ),
+                    center = center,
+                    radius = auraRadius
+                ),
+                center = center,
+                radius = auraRadius
+            )
+
+            // Anel orbital externo
+            val outerR = minSide * (0.26f + 0.14f * haloReveal)
+            drawArc(
                 brush = Brush.sweepGradient(
                     colors = listOf(
-                        accentColor.copy(alpha = ringAlpha),
-                        OrbosIndigo.copy(alpha = ringAlpha),
-                        OrbosMagenta.copy(alpha = ringAlpha),
-                        accentColor.copy(alpha = ringAlpha)
-                    )
+                        Color.Transparent,
+                        Color(0xFF1D6BFF).copy(alpha = 0.55f * haloReveal),
+                        accentColor.copy(alpha = 0.85f * haloReveal),
+                        Color.Transparent
+                    ),
+                    center = center
                 ),
-                style = Stroke(width = 6f, cap = StrokeCap.Round)
+                startAngle = outerOrbitSpin,
+                sweepAngle = 210f,
+                useCenter = false,
+                topLeft = Offset(center.x - outerR, center.y - outerR),
+                size = androidx.compose.ui.geometry.Size(outerR * 2f, outerR * 2f),
+                style = Stroke(width = 3.5f, cap = StrokeCap.Round)
+            )
+
+            // Anel orbital interno contra-rotativo
+            val innerR = minSide * (0.21f + 0.09f * haloReveal)
+            drawArc(
+                brush = Brush.sweepGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        OrbosSky.copy(alpha = 0.7f * haloReveal),
+                        Color.White.copy(alpha = 0.45f * haloReveal),
+                        Color.Transparent
+                    ),
+                    center = center
+                ),
+                startAngle = innerOrbitSpin,
+                sweepAngle = 165f,
+                useCenter = false,
+                topLeft = Offset(center.x - innerR, center.y - innerR),
+                size = androidx.compose.ui.geometry.Size(innerR * 2f, innerR * 2f),
+                style = Stroke(width = 2.2f, cap = StrokeCap.Round)
             )
         }
 
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(24.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
         ) {
-            Text(
-                text = "ORBOS • ORBY 2.0",
-                fontFamily = SpaceGroteskFontFamily,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = accentColor.copy(alpha = 0.85f),
-                letterSpacing = 4.sp
-            )
-            Spacer(modifier = Modifier.height(26.dp))
-
-            if (bootPhase == 1 || bootPhase == 2) {
-                Box(
-                    modifier = Modifier
-                        .liquidGlassSurface(cornerRadius = 24.dp, heavy = true)
-                        .padding(horizontal = 40.dp, vertical = 22.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = bootStepText,
-                        fontFamily = SpaceGroteskFontFamily,
-                        fontSize = 40.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = accentColor,
-                        letterSpacing = 4.sp
-                    )
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(250.dp, 165.dp)
-                        .liquidGlassSurface(cornerRadius = 24.dp, heavy = true),
-                    contentAlignment = Alignment.Center
-                ) {
-                    RobotFaceCanvas(
-                        emotion = currentEmotion,
-                        neonColor = accentColor,
-                        cameraLookOffset = lookOffset
+            Box(
+                modifier = Modifier
+                    .widthIn(max = 330.dp)
+                    .fillMaxWidth(0.86f)
+                    .aspectRatio(1.5f)
+                    .graphicsLayer {
+                        alpha = logoAlpha
+                        scaleX = logoScale
+                        scaleY = logoScale
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.vorqen_cover_logo),
+                    contentDescription = "Vorqen",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+                // Reflexo luminoso suave passando pelo emblema
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val beamX = size.width * sweepFraction
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                accentColor.copy(alpha = 0.14f * logoAlpha),
+                                Color.Transparent
+                            ),
+                            start = Offset(beamX - size.width * 0.18f, 0f),
+                            end = Offset(beamX + size.width * 0.18f, size.height)
+                        )
                     )
                 }
             }
 
             Spacer(modifier = Modifier.height(22.dp))
-            val statusText = when (bootPhase) {
-                1 -> "Inicializando núcleo ORBOS & Voz Dipper..."
-                2 -> "Sincronizando matriz RoboEyes..."
-                3 -> "Calibrando visão Gemini Live..."
-                else -> "Sistema 100% operacional!"
-            }
-            Text(
-                text = statusText,
-                fontSize = 13.sp,
-                color = Color(0xFFC8FFDC),
-                fontWeight = FontWeight.Medium
-            )
 
-            Spacer(modifier = Modifier.height(28.dp))
-            Button(
-                onClick = onSkip,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color.White.copy(alpha = 0.12f),
-                    contentColor = accentColor
-                ),
-                shape = RoundedCornerShape(50),
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f))
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.graphicsLayer {
+                    alpha = statusReveal
+                    translationY = (1f - statusReveal) * 22f
+                }
             ) {
-                Text("Pular Abertura", fontSize = 12.sp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .border(1.dp, accentColor.copy(alpha = 0.38f), RoundedCornerShape(50))
+                        .padding(horizontal = 14.dp, vertical = 7.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(OrbosEmerald)
+                    )
+                    Text(
+                        text = "${activePersona.displayName} • Núcleo Neural Pronto",
+                        fontFamily = SpaceGroteskFontFamily,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White.copy(alpha = 0.92f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Barra de energia contínua (sem saltos discretos)
+                Box(
+                    modifier = Modifier
+                        .width(190.dp)
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.White.copy(alpha = 0.12f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(barFill)
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                Brush.horizontalGradient(
+                                    colors = listOf(
+                                        Color(0xFF1D6BFF),
+                                        accentColor,
+                                        OrbosEmerald
+                                    )
+                                )
+                            )
+                    )
+                }
             }
+        }
+
+        Button(
+            onClick = onSkip,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Color.White.copy(alpha = 0.08f),
+                contentColor = Color.White.copy(alpha = 0.85f)
+            ),
+            shape = RoundedCornerShape(50),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 28.dp)
+                .heightIn(min = 48.dp)
+                .testTag("skip_boot_button")
+        ) {
+            Text("Pular", fontSize = 12.sp, fontWeight = FontWeight.Medium)
         }
     }
 }

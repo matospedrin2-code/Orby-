@@ -1,6 +1,6 @@
 {
-  "name": "Orby",
-  "description": "Orby - Robô virtual inteligente com 56 expressões neon, controle por voz contínuo, visão por câmera e sons táteis.",
+  "name": "Vorqen",
+  "description": "Vorqen - Ecossistema de assistentes inteligentes (Orby, Nexus e Aurora) com reconhecimento facial local, voz Gemini natural e desktop integrado.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -26,6 +26,8 @@ import com.example.ui.theme.NeonCyan
 import com.example.vision.VisionManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -49,9 +51,7 @@ data class RobotUiState(
     val searchSummaryData: com.example.ui.hud.SearchSummaryData = com.example.ui.hud.SearchSummaryData(),
     val batteryPercentage: Int = 85,
     val isWifiConnected: Boolean = true,
-    val isBooting: Boolean = true, // Abertura / Animação de Boot
-    val bootStepText: String = "O . . .",
-    val bootPhase: Int = 1, // 1: FORMANDO_NOME, 2: TRANSICAO_NOME_ROSTO, 3: ROSTO_OLHANDO, 4: COMPLETO
+    val isBooting: Boolean = true, // Abertura fluida Vorqen
     val isCameraTrackingActive: Boolean = true,
     val isAiModeEnabled: Boolean = true, // Web & Gemini search capable
     val totalApiTokensUsed: Int = 0,
@@ -256,6 +256,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        localFaceSecurityManager.setActiveAssistantName(_uiState.value.activePersona.displayName)
         startInactivityMonitor()
         iniciarSequenciaBoot()
         startAutonomousIdleLoop()
@@ -274,6 +275,10 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
         inactivityTimerJob = viewModelScope.launch {
             while (true) {
                 delay(30_000) // Check every 30 seconds
+                val becameRestricted = localFaceSecurityManager.checkInactivityPolicy()
+                if (becameRestricted && _uiState.value.lastActionTag != "Modo Básico (24h+)") {
+                    _uiState.update { it.copy(lastActionTag = "Modo Básico (24h+)") }
+                }
                 val elapsed = System.currentTimeMillis() - lastInteractionTimestamp
                 // 30 minutes of inactivity -> sleep
                 if (elapsed >= 30 * 60 * 1000L && !_uiState.value.isSleeping && !_uiState.value.isSpeaking) {
@@ -285,6 +290,17 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun registerInteraction() {
         lastInteractionTimestamp = System.currentTimeMillis()
+        localFaceSecurityManager.recordUserActivity(lastInteractionTimestamp)
+    }
+
+    fun checkInactivityOnResume() {
+        val restricted = localFaceSecurityManager.checkInactivityPolicy()
+        val sec = localFaceSecurityManager.state.value
+        if (sec.isManuallyLocked && !_uiState.value.isBooting) {
+            openOrbosWindow(ActiveOrbosWindow.JARVIS_FACE_SECURITY)
+        } else if (restricted) {
+            _uiState.update { it.copy(lastActionTag = "Modo Básico (24h+)") }
+        }
     }
 
     fun alternarMute(silenciar: Boolean) {
@@ -442,6 +458,17 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        // Se o sistema foi bloqueado explicitamente pelo usuário, só libera após reconhecimento facial
+        if (_uiState.value.jarvisSecurityState.isManuallyLocked) {
+            openOrbosWindow(ActiveOrbosWindow.JARVIS_FACE_SECURITY)
+            _uiState.update { it.copy(lastActionTag = "Bloqueado (Exige Face)") }
+            speakAndReact(
+                "Sistema bloqueado. Faça o reconhecimento facial para desbloquear.",
+                RobotEmotion.DETERMINED
+            )
+            return
+        }
+
         // Remove apenas o prefixo inicial de chamado (ex.: "Ei Orby, ...") preservando palavras no meio da frase
         val leadingWakeRegex = Regex(
             """^(?:(?:ei|oi|olá|ola|hey|ok|fala|alô|alo)\s+)?(?:orby|orbi|orbe|orbie|olby|olbe|orvi|robô|robo|nexus|nexos|nexo|necsus|jarvis|aurora|sexta-feira|sexta feira|friday|chefe)[,!?:;\s-]*""",
@@ -451,6 +478,12 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
         // Aplica uma segunda passada caso tenha "Ei Nexus, chefe ..."
         cleanQuery = cleanQuery.replace(leadingWakeRegex, "").trim()
         val cleanLower = cleanQuery.lowercase()
+
+        // Solicitação explícita de bloqueio (só desbloqueia com reconhecimento facial)
+        if (isExplicitLockCommand(cleanLower) || isExplicitLockCommand(lower)) {
+            lockJarvisSecurity()
+            return
+        }
 
         // Se chamou especificamente um assistente apenas pelo nome (ex: "Oi Nexus", "Aurora"), troca para ele
         if (cleanLower.isBlank() || cleanLower == "oi" || cleanLower == "olá" || cleanLower == "ola" || cleanLower == "ei") {
@@ -471,6 +504,28 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                     AssistantPersona.AURORA -> "Oi, estou por aqui. O que você tem em mente?"
                 }
                 speakAndReact(greeting, RobotEmotion.CALLED_ATTENTION)
+            }
+            return
+        }
+
+        // Modo Básico por inatividade >= 24h: permite o básico em segundo plano e exige rosto para ações precisas
+        val inactivityRestricted = localFaceSecurityManager.checkInactivityPolicy()
+        if (inactivityRestricted) {
+            if (!isBasicAllowedIn24hStandby(cleanLower) && !isBasicAllowedIn24hStandby(lower)) {
+                requireFaceReauthForPreciseAction()
+                return
+            }
+            if (handleBasic24hStandbyCommand(cleanLower) || handleBasic24hStandbyCommand(lower)) {
+                returnToNeutralJob?.cancel()
+                isConversationActive = true
+                return
+            }
+            viewModelScope.launch {
+                val offlineBasic = OfflineBotBrain.respond(cleanQuery)
+                _uiState.update { it.copy(lastActionTag = "Modo Básico (24h+)") }
+                appendChatTurn(isUser = true, text = cleanQuery)
+                appendChatTurn(isUser = false, text = offlineBasic.text, actionBadge = "Modo Básico 24h+")
+                speakAndReact(offlineBasic.text, offlineBasic.emotion)
             }
             return
         }
@@ -497,25 +552,40 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
         appendChatTurn(isUser = true, text = cleanQuery)
 
         viewModelScope.launch {
-            telemetryManager.atualizarWifi()
             val shouldRunWebSearch = _uiState.value.autoWebSearchInChat && shouldSearchWebFor(cleanQuery)
-            val webResults = if (shouldRunWebSearch) {
-                InAppWebSearchEngine.searchWeb(cleanQuery)
-            } else {
-                emptyList()
+            val currentPersona = _uiState.value.activePersona
+            val aiEnabled = _uiState.value.isAiModeEnabled
+
+            // Coleta Wi-Fi, memória, telemetria em tempo real e busca web em paralelo para latência mínima
+            val (webResults, memoryHints, realtimeContext) = coroutineScope {
+                val wifiJob = async(Dispatchers.IO) { telemetryManager.atualizarWifi() }
+                val webJob = async(Dispatchers.IO) {
+                    if (shouldRunWebSearch) InAppWebSearchEngine.searchWeb(cleanQuery) else emptyList()
+                }
+                val memJob = async(Dispatchers.IO) {
+                    if (aiEnabled) memoryManager.carregarMemoria() else emptyMap()
+                }
+                val ctxJob = async(Dispatchers.IO) { telemetryManager.buildRealtimeContextSummary() }
+                wifiJob.await()
+                Triple(webJob.await(), memJob.await(), ctxJob.await())
             }
             val webContext = InAppWebSearchEngine.formatContextForGemini(webResults)
-            val realtimeContext = telemetryManager.buildRealtimeContextSummary()
-            val currentPersona = _uiState.value.activePersona
 
-            val smartResult = if (_uiState.value.isAiModeEnabled) {
-                val memoryHints = memoryManager.carregarMemoria()
+            var lastStreamEmitMs = 0L
+            val smartResult = if (aiEnabled) {
                 geminiService.generateSmartResponse(
                     prompt = cleanQuery,
                     memoryHints = memoryHints,
                     webSearchContext = webContext,
                     persona = currentPersona,
-                    deviceAndEnvironmentContext = realtimeContext
+                    deviceAndEnvironmentContext = realtimeContext,
+                    onPartialText = { partial ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastStreamEmitMs >= 75L) {
+                            lastStreamEmitMs = now
+                            _uiState.update { it.copy(lastAssistantMessage = partial) }
+                        }
+                    }
                 )
             } else {
                 Result.success(GeminiSmartResponse(OfflineBotBrain.respond(cleanQuery), null))
@@ -539,16 +609,15 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             val dialogue = smart.dialogue
-            _uiState.update { it.copy(isThinking = false) }
 
             smart.action?.let { directive ->
                 executarAcaoGemini(directive)
             } ?: run {
                 if (smartResult.isSuccess) {
                     val tag = if (webResults.isNotEmpty()) {
-                        "Gemini 3.8 + Busca Web (${webResults.size})"
+                        "Gemini 4 + Busca Web (${webResults.size})"
                     } else if (_uiState.value.isAiModeEnabled) {
-                        "Gemini 3.8 Flash"
+                        "Gemini 4 Rápido"
                     } else {
                         "Modo Local"
                     }
@@ -568,7 +637,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                 val summaryData = com.example.ui.hud.SearchSummaryData(
                     query = cleanQuery.replaceFirstChar { it.uppercase() },
                     resumo = dialogue.text,
-                    vantagens = if (webResults.isNotEmpty()) "Busca Web integrada + Gemini 3.8 Flash." else "Processamento inteligente com Gemini 3.8 Flash.",
+                    vantagens = if (webResults.isNotEmpty()) "Busca Web integrada + Gemini 4." else "Processamento rápido com Gemini 4.",
                     desvantagens = "",
                     conclusao = "Informação neural processada via Firebase AI Logic."
                 )
@@ -580,6 +649,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
+            // Mantém animação de pensamento ativa até a fala iniciar no onStart, garantindo sincronia labial exata
             speakAndReact(dialogue.text, dialogue.emotion) {
                 if (dialogue.text.length > 110 && _uiState.value.activeOrbosWindow != ActiveOrbosWindow.CHAT_SEARCH) {
                     agendarRetornoAoLugar(10000L)
@@ -853,7 +923,8 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
             lower.contains("modo jarvis segurança") || lower.contains("modo jarvis seguranca")
         ) {
             openOrbosWindow(ActiveOrbosWindow.JARVIS_FACE_SECURITY)
-            speakAndReact("Abrindo o módulo de reconhecimento facial local estilo J.A.R.V.I.S.", RobotEmotion.DETERMINED)
+            val assistantName = _uiState.value.activePersona.displayName
+            speakAndReact("Abrindo o módulo de reconhecimento facial local de $assistantName.", RobotEmotion.DETERMINED)
             return true
         }
 
@@ -1251,6 +1322,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
      * para percepção visual inteligente do ambiente/usuário em tempo real.
      */
     fun executarGeminiLiveVisao(prompt: String = "") {
+        if (requireUnlockOrReauthIfRestricted()) return
         returnToNeutralJob?.cancel()
         speechInputManager?.pauseListening()
         isConversationActive = true
@@ -1374,18 +1446,31 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
         onFinished: (() -> Unit)? = null
     ) {
         _uiState.update { it.copy(lastAssistantMessage = responseText) }
-        if (_uiState.value.isMuted) return
+        if (_uiState.value.isMuted || !soundManager.isTtsEnabled) {
+            _uiState.update {
+                it.copy(
+                    isThinking = false,
+                    isSpeaking = false,
+                    speechAudioAmplitude = 0f,
+                    estadoAssistente = if (it.isMuted) EstadoAssistente.MUTED else EstadoAssistente.IDLE
+                )
+            }
+            setEmotion(emotion)
+            onFinished?.invoke()
+            return
+        }
         speechJob?.cancel()
         returnToNeutralJob?.cancel()
 
-        // 1. Sempre pausa a escuta do microfone enquanto o robô fala (evita eco, erro de microfone e conflito de áudio)
+        // 1. Sempre pausa a escuta do microfone enquanto o robô prepara e fala
         speechInputManager?.pauseListening()
 
         setEmotion(emotion)
         _uiState.update {
             it.copy(
-                isSpeaking = true,
-                estadoAssistente = EstadoAssistente.SPEAKING
+                isThinking = true,
+                isSpeaking = false,
+                estadoAssistente = EstadoAssistente.IDLE
             )
         }
 
@@ -1398,6 +1483,13 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
             emotion = emotion,
             onStart = {
                 ttsStarted = true
+                _uiState.update {
+                    it.copy(
+                        isThinking = false,
+                        isSpeaking = true,
+                        estadoAssistente = EstadoAssistente.SPEAKING
+                    )
+                }
                 if (!soundManager.useGeminiVoices) {
                     lipSyncEngine.startSpeaking(responseText, soundManager.voiceSpeed)
                 }
@@ -1412,6 +1504,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                 lipSyncEngine.stopSpeaking()
                 _uiState.update {
                     it.copy(
+                        isThinking = false,
                         isSpeaking = false,
                         speechAudioAmplitude = 0f,
                         estadoAssistente = if (it.isMuted) EstadoAssistente.MUTED else EstadoAssistente.IDLE
@@ -1421,7 +1514,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                     onFinished()
                 } else {
                     returnToNeutralJob = viewModelScope.launch {
-                        delay(600)
+                        delay(240)
                         if (!_uiState.value.isVigilant && !_uiState.value.isMuted) {
                             _uiState.update { it.copy(currentEmotion = RobotEmotion.NEUTRAL_ATTENTIVE) }
                             speechInputManager?.resumeListening()
@@ -1431,14 +1524,15 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
             }
         )
 
-        // Timeout de segurança amplo para síntese neural Gemini + leitura completa de frases longas
+        // Timeout de segurança para síntese neural Gemini + leitura completa
         speechJob = viewModelScope.launch {
-            val estimatedDurationMs = maxOf(35_000L, responseText.length * 160L + 15_000L)
+            val estimatedDurationMs = maxOf(28_000L, responseText.length * 140L + 12_000L)
             delay(estimatedDurationMs)
-            if (!ttsStarted && _uiState.value.isSpeaking || _uiState.value.isSpeaking) {
+            if ((!ttsStarted && _uiState.value.isThinking) || _uiState.value.isSpeaking) {
                 lipSyncEngine.stopSpeaking()
                 _uiState.update {
                     it.copy(
+                        isThinking = false,
                         isSpeaking = false,
                         speechAudioAmplitude = 0f,
                         estadoAssistente = if (it.isMuted) EstadoAssistente.MUTED else EstadoAssistente.IDLE
@@ -1447,7 +1541,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                 if (onFinished != null) {
                     onFinished()
                 } else if (returnToNeutralJob == null || !returnToNeutralJob!!.isActive) {
-                    delay(500)
+                    delay(240)
                     if (!_uiState.value.isVigilant && !_uiState.value.isMuted) {
                         _uiState.update { it.copy(currentEmotion = RobotEmotion.NEUTRAL_ATTENTIVE) }
                         speechInputManager?.resumeListening()
@@ -1459,76 +1553,81 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
 
     fun iniciarSequenciaBoot() {
         bootJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isBooting = true,
+                currentEmotion = RobotEmotion.NEUTRAL_ATTENTIVE,
+                estadoAssistente = EstadoAssistente.IDLE
+            )
+        }
+        soundManager.playBootChime()
         bootJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isBooting = true,
-                    bootStepText = "O . . .",
-                    bootPhase = 1,
-                    currentEmotion = RobotEmotion.SLEEPING,
-                    estadoAssistente = EstadoAssistente.IDLE
-                )
+            // Segurança para concluir automaticamente caso a tela seja inicializada sem animação de UI ativa
+            delay(3600)
+            if (_uiState.value.isBooting) {
+                concluirBoot()
             }
-            soundManager.playBootChime()
-            delay(800)
-            _uiState.update { it.copy(bootStepText = "Or . .") }
-            delay(800)
-            _uiState.update { it.copy(bootStepText = "Orby") }
-            delay(1200)
-
-            // Passo 2: O nome se funde e se transforma no rostinho digital
-            _uiState.update {
-                it.copy(
-                    bootStepText = "[ = _ = ]",
-                    bootPhase = 2,
-                    currentEmotion = RobotEmotion.SLEEPING
-                )
-            }
-            delay(1400)
-
-            // Passo 3: O rostinho acorda e olha para os lados
-            _uiState.update {
-                it.copy(
-                    bootPhase = 3,
-                    currentEmotion = RobotEmotion.CONTENT
-                )
-            }
-            visionManager.setManualLookOffset(Offset(-16f, 0f))
-            soundManager.playEmotionSound(RobotEmotion.CONTENT)
-            delay(700)
-
-            visionManager.setManualLookOffset(Offset(16f, 0f))
-            soundManager.playEmotionSound(RobotEmotion.CONTENT)
-            delay(700)
-
-            visionManager.setManualLookOffset(Offset(0f, 0f))
-            _uiState.update { it.copy(currentEmotion = RobotEmotion.NEUTRAL_ATTENTIVE) }
-            soundManager.playEmotionSound(RobotEmotion.NEUTRAL_ATTENTIVE)
-            delay(800)
-
-            // Inicialização concluída com sucesso
-            _uiState.update {
-                it.copy(
-                    isBooting = false,
-                    bootPhase = 4,
-                    currentEmotion = RobotEmotion.NEUTRAL_ATTENTIVE,
-                    estadoAssistente = EstadoAssistente.IDLE
-                )
-            }
-            speakAndReact("Sistemas operacionais ativos. Orby pronto para operar.", RobotEmotion.NEUTRAL_ATTENTIVE)
         }
     }
 
-    fun pularBoot() {
+    fun concluirBoot() {
+        if (!_uiState.value.isBooting) return
         bootJob?.cancel()
         visionManager.setManualLookOffset(Offset.Zero)
         _uiState.update {
             it.copy(
                 isBooting = false,
-                bootPhase = 4,
                 currentEmotion = RobotEmotion.NEUTRAL_ATTENTIVE,
                 estadoAssistente = EstadoAssistente.IDLE
             )
+        }
+        handleSecurityLifecycleOnBootFinished(speakDefaultReady = true)
+    }
+
+    fun pularBoot() {
+        if (!_uiState.value.isBooting) return
+        bootJob?.cancel()
+        visionManager.setManualLookOffset(Offset.Zero)
+        _uiState.update {
+            it.copy(
+                isBooting = false,
+                currentEmotion = RobotEmotion.NEUTRAL_ATTENTIVE,
+                estadoAssistente = EstadoAssistente.IDLE
+            )
+        }
+        handleSecurityLifecycleOnBootFinished(speakDefaultReady = false)
+    }
+
+    private fun handleSecurityLifecycleOnBootFinished(speakDefaultReady: Boolean) {
+        localFaceSecurityManager.checkInactivityPolicy()
+        val sec = localFaceSecurityManager.state.value
+        when {
+            sec.isManuallyLocked -> {
+                openOrbosWindow(ActiveOrbosWindow.JARVIS_FACE_SECURITY)
+                _uiState.update { it.copy(lastActionTag = "Sistema Bloqueado") }
+                speakAndReact(
+                    "Sistema bloqueado. Aproxime seu rosto para desbloquear.",
+                    RobotEmotion.DETERMINED
+                )
+            }
+            !sec.firstSetupCompleted -> {
+                openOrbosWindow(ActiveOrbosWindow.JARVIS_FACE_SECURITY)
+                _uiState.update { it.copy(lastActionTag = "1º Acesso • Biometria") }
+                speakAndReact(
+                    "Primeiro acesso detectado. Configure seu reconhecimento facial local.",
+                    RobotEmotion.CURIOUS
+                )
+            }
+            sec.isInactivityRestricted -> {
+                _uiState.update { it.copy(lastActionTag = "Modo Básico (24h+)") }
+                speakAndReact(
+                    "Você ficou mais de 24 horas sem usar o app. Modo básico ativo; confirme seu rosto quando quiser recursos mais precisos.",
+                    RobotEmotion.NEUTRAL_ATTENTIVE
+                )
+            }
+            speakDefaultReady -> {
+                speakAndReact("Sistemas operacionais ativos. Orby pronto para operar.", RobotEmotion.NEUTRAL_ATTENTIVE)
+            }
         }
     }
 
@@ -1893,8 +1992,8 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                 resultadoTexto = "Realizei a varredura completa dos arquivos locais e da rede sobre '$termoLimpo'. O assunto abrange estruturas complexas e dados correlacionados."
             }
 
-            // Simulação do tempo de análise profunda
-            delay(4000)
+            // Breve pausa apenas para fechar suavemente o indicador animado
+            delay(500)
 
             // 4. Finalização da busca e remoção do indicador visual
             _uiState.update {
@@ -2005,6 +2104,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pesquisarEExibirNoHud(termo: String) {
+        if (requireUnlockOrReauthIfRestricted()) return
         registerInteraction()
         appendChatTurn(isUser = true, text = "Pesquisar: $termo")
         _uiState.update {
@@ -2014,15 +2114,38 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         viewModelScope.launch {
-            telemetryManager.atualizarWifi()
-            val webResults = InAppWebSearchEngine.searchWeb(termo).take(5)
+            val (webResults) = coroutineScope {
+                val wifiJob = async(Dispatchers.IO) { telemetryManager.atualizarWifi() }
+                val webJob = async(Dispatchers.IO) { InAppWebSearchEngine.searchWeb(termo).take(5) }
+                wifiJob.await()
+                listOf(webJob.await())
+            }
             val webContext = InAppWebSearchEngine.formatContextForGemini(webResults)
             val summaryData = if (_uiState.value.isAiModeEnabled) {
+                var lastPartialMs = 0L
                 geminiService.generateDeepSearchSummary(
                     query = termo,
                     persona = _uiState.value.activePersona,
                     webSearchContext = webContext,
-                    fallbackWebResults = webResults
+                    fallbackWebResults = webResults,
+                    onPartialSummary = { partial ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastPartialMs >= 90L && partial.isNotBlank()) {
+                            lastPartialMs = now
+                            _uiState.update {
+                                it.copy(
+                                    hudMode = com.example.ui.hud.HudMode.SEARCH_SUMMARY,
+                                    searchSummaryData = com.example.ui.hud.SearchSummaryData(
+                                        query = termo.replaceFirstChar { c -> c.uppercase() },
+                                        resumo = partial.take(540),
+                                        vantagens = if (webResults.isNotEmpty()) "${webResults.size} fontes em análise..." else "Processando resumo em tempo real...",
+                                        desvantagens = "",
+                                        conclusao = "Sincronizando..."
+                                    )
+                                )
+                            }
+                        }
+                    }
                 )
             } else {
                 val resumoWeb = webResults.take(2).joinToString(" ") { "${it.title}: ${it.snippet}" }
@@ -2035,7 +2158,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                 com.example.ui.hud.SearchSummaryData(
                     query = termo.replaceFirstChar { it.uppercase() },
                     resumo = textoFinal.take(540),
-                    vantagens = if (webResults.isNotEmpty()) "${webResults.size} fontes encontradas na internet." else "Busca na Web e Wikipedia dentro do Orby.",
+                    vantagens = if (webResults.isNotEmpty()) "${webResults.size} fontes encontradas na internet." else "Busca na Web e Wikipedia dentro do Vorqen.",
                     desvantagens = "",
                     conclusao = webResults.firstOrNull()?.let { "Fonte principal: ${it.source}" } ?: "Ative o Gemini para análises completas."
                 )
@@ -2043,11 +2166,10 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
 
             _uiState.update {
                 it.copy(
-                    isThinking = false,
                     hudMode = com.example.ui.hud.HudMode.SEARCH_SUMMARY,
                     searchSummaryData = summaryData,
                     lastAssistantMessage = summaryData.resumo,
-                    lastActionTag = if (webResults.isNotEmpty()) "Busca Web (${webResults.size})" else "Busca Web no Orby"
+                    lastActionTag = if (webResults.isNotEmpty()) "Busca Web (${webResults.size})" else "Busca Web no Vorqen"
                 )
             }
             appendChatTurn(
@@ -2070,6 +2192,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun buscarDocumentoNoCelular(nomeArquivo: String) {
+        if (requireUnlockOrReauthIfRestricted()) return
         registerInteraction()
         if (nomeArquivo.isBlank()) {
             speakAndReact("Diga o nome do documento que deseja procurar.", RobotEmotion.NEUTRAL_ATTENTIVE)
@@ -2210,6 +2333,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.activePersona == target && !speakGreeting) return
         soundManager.applyPersonaVoice(target)
         soundManager.playPersonaMorphChime(target)
+        localFaceSecurityManager.setActiveAssistantName(target.displayName)
         _uiState.update {
             it.copy(
                 activePersona = target,
@@ -2227,7 +2351,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                 AssistantPersona.AURORA -> "Oi, sou a Aurora. Que bom conversar com você — por onde a gente começa?"
             }
             viewModelScope.launch {
-                delay(320)
+                delay(90)
                 speakAndReact(greeting, RobotEmotion.HAPPY)
             }
         }
@@ -2239,6 +2363,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun executarDiagnosticoSistema(speakOut: Boolean = true) {
+        if (requireUnlockOrReauthIfRestricted()) return
         registerInteraction()
         val st = _uiState.value
         val netStatus = if (st.isWifiConnected) "Wi-Fi conectado" else "Offline"
@@ -2263,6 +2388,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun executarBriefingDiario() {
+        if (requireUnlockOrReauthIfRestricted()) return
         registerInteraction()
         val hora = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date())
         val lembretes = memoryManager.consultarLembretes()
@@ -2285,6 +2411,7 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun ativarModoFoco(speakOut: Boolean = true) {
+        if (requireUnlockOrReauthIfRestricted()) return
         registerInteraction()
         setScreenBrightness(0.75f)
         assistantActionManager.criarTimer(25 * 60, "Sessão Foco ORBOS")
@@ -2547,6 +2674,13 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeOrbosWindow() {
+        val sec = localFaceSecurityManager.state.value
+        if (_uiState.value.activeOrbosWindow == ActiveOrbosWindow.JARVIS_FACE_SECURITY && sec.isManuallyLocked) {
+            return
+        }
+        if (_uiState.value.activeOrbosWindow == ActiveOrbosWindow.JARVIS_FACE_SECURITY && !sec.firstSetupCompleted) {
+            localFaceSecurityManager.markFirstSetupCompleted()
+        }
         visionManager.onSecurityFrameListener = null
         localFaceSecurityManager.setScanningActive(false)
         _uiState.update { it.copy(activeOrbosWindow = ActiveOrbosWindow.NONE) }
@@ -2692,10 +2826,15 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun lockJarvisSecurity() {
-        registerInteraction()
+        lastInteractionTimestamp = System.currentTimeMillis()
         localFaceSecurityManager.lockSystem()
-        _uiState.update { it.copy(lastActionTag = "J.A.R.V.I.S. Travado") }
-        speakAndReact("Sistema bloqueado.", RobotEmotion.DETERMINED)
+        openOrbosWindow(ActiveOrbosWindow.JARVIS_FACE_SECURITY)
+        val assistantName = _uiState.value.activePersona.displayName
+        _uiState.update { it.copy(lastActionTag = "$assistantName Bloqueado") }
+        speakAndReact(
+            "Sistema bloqueado. Somente o reconhecimento facial poderá desbloquear.",
+            RobotEmotion.DETERMINED
+        )
     }
 
     fun clearJarvisReference() {
@@ -2704,18 +2843,77 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(lastActionTag = "Referência Removida") }
     }
 
+    private fun requireUnlockOrReauthIfRestricted(): Boolean {
+        val sec = localFaceSecurityManager.state.value
+        if (sec.isManuallyLocked) {
+            openOrbosWindow(ActiveOrbosWindow.JARVIS_FACE_SECURITY)
+            _uiState.update { it.copy(lastActionTag = "Bloqueado (Exige Face)") }
+            speakAndReact("Sistema bloqueado. Faça o reconhecimento facial para desbloquear.", RobotEmotion.DETERMINED)
+            return true
+        }
+        if (localFaceSecurityManager.checkInactivityPolicy()) {
+            requireFaceReauthForPreciseAction()
+            return true
+        }
+        return false
+    }
+
+    fun requireFaceReauthForPreciseAction() {
+        openOrbosWindow(ActiveOrbosWindow.JARVIS_FACE_SECURITY)
+        _uiState.update { it.copy(lastActionTag = "Exige Face (24h+)") }
+        speakAndReact(
+            "Você ficou mais de 24 horas sem usar o app. No modo básico sigo com funções simples, mas para ações mais precisas preciso reconhecer seu rosto novamente.",
+            RobotEmotion.CURIOUS
+        )
+    }
+
+    private fun handleBasic24hStandbyCommand(lower: String): Boolean {
+        val isClock = lower == "horas" || lower == "que horas" || lower == "que horas são" || lower == "que horas sao" ||
+            lower.contains("que horas") || lower.contains("horário") || lower.contains("horario")
+        if (isClock) {
+            exibirRelogioHud()
+            return true
+        }
+        if (lower.contains("bateria") || lower == "status") {
+            val bat = _uiState.value.batteryPercentage
+            val msg = "Modo básico ativo: bateria do aparelho em $bat por cento."
+            speakAndReact(msg, RobotEmotion.SATISFIED)
+            return true
+        }
+        if (lower.contains("clima") || lower.contains("temperatura") || lower.contains("previsão") || lower.contains("previsao")) {
+            val st = _uiState.value
+            val msg = "Modo básico: temperatura atual ${st.weatherSummary} (${st.weatherDetails})."
+            speakAndReact(msg, RobotEmotion.HAPPY)
+            return true
+        }
+        if (lower.contains("reconhecimento facial") || lower.contains("face id") || lower.contains("desbloquear")) {
+            openOrbosWindow(ActiveOrbosWindow.JARVIS_FACE_SECURITY)
+            speakAndReact("Abrindo a verificação facial para restaurar todos os recursos.", RobotEmotion.DETERMINED)
+            return true
+        }
+        val calc = assistantActionManager.calcularExpressao(lower)
+        if (calc != null) {
+            _uiState.update { it.copy(lastActionTag = "Cálculo Básico") }
+            speakAndReact(calc, RobotEmotion.SATISFIED)
+            return true
+        }
+        return false
+    }
+
     private suspend fun handleJarvisUnlockedByFace(userName: String) {
         localFaceSecurityManager.setQueryingGemini(true)
+        val assistantName = _uiState.value.activePersona.displayName
         _uiState.update { it.copy(lastActionTag = "Face Confirmada: $userName") }
         val result = geminiService.queryJarvisAssistant(
             message = "Rosto confirmado. Dê uma saudação curta confirmando acesso liberado.",
-            userName = userName
+            userName = userName,
+            assistantName = assistantName
         )
         result.onSuccess { reply ->
             localFaceSecurityManager.updateJarvisResponse(reply)
             speakAndReact(reply, RobotEmotion.SATISFIED)
         }.onFailure { err ->
-            val fallback = "Acesso confirmado, $userName. Sistema J.A.R.V.I.S. desbloqueado localmente."
+            val fallback = "Acesso confirmado, $userName. Sistema $assistantName desbloqueado localmente."
             localFaceSecurityManager.updateJarvisResponse(
                 fallback,
                 "Gemini Flash indisponível agora (${GeminiBotService.formatUserVisibleError(err)})."
@@ -2742,17 +2940,19 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val assistantName = _uiState.value.activePersona.displayName
         localFaceSecurityManager.setQueryingGemini(true)
         viewModelScope.launch {
             val result = geminiService.queryJarvisAssistant(
                 message = trimmed,
-                userName = secState.userName
+                userName = secState.userName,
+                assistantName = assistantName
             )
             result.onSuccess { reply ->
                 localFaceSecurityManager.updateJarvisResponse(reply)
-                _uiState.update { it.copy(lastActionTag = "J.A.R.V.I.S. OK") }
+                _uiState.update { it.copy(lastActionTag = "$assistantName OK") }
                 appendChatTurn(isUser = true, text = trimmed)
-                appendChatTurn(isUser = false, text = reply, actionBadge = "J.A.R.V.I.S. Face ID")
+                appendChatTurn(isUser = false, text = reply, actionBadge = "$assistantName Face ID")
                 speakAndReact(reply, RobotEmotion.SATISFIED)
             }.onFailure { err ->
                 val errMsg = GeminiBotService.formatUserVisibleError(err)
@@ -2762,6 +2962,32 @@ class RobotViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 speakAndReact("Falha ao consultar o Gemini: $errMsg", RobotEmotion.CONFUSED)
             }
+        }
+    }
+
+    companion object {
+        fun isExplicitLockCommand(lowerText: String): Boolean {
+            val q = lowerText.lowercase().trim()
+            return q == "travar" || q == "bloquear" || q == "trava" || q == "bloqueia" ||
+                q.contains("bloquear sistema") || q.contains("travar sistema") ||
+                q.contains("bloquear aplicativo") || q.contains("travar aplicativo") ||
+                q.contains("bloquear o app") || q.contains("travar o app") ||
+                q.contains("ativar bloqueio") || q.contains("modo bloqueio")
+        }
+
+        fun isBasicAllowedIn24hStandby(lowerText: String): Boolean {
+            val q = lowerText.lowercase().trim()
+            if (q.isBlank()) return true
+            val basicWords = listOf(
+                "oi", "olá", "ola", "e aí", "e ai", "tudo bem", "bom dia", "boa tarde",
+                "boa noite", "beleza", "valeu", "obrigado", "obrigada", "ok",
+                "quem é você", "quem e voce", "horas", "hora", "horário", "horario",
+                "que dia", "bateria", "status", "clima", "temperatura", "previsão",
+                "previsao", "dormir", "acordar", "descansa", "silêncio", "silencio",
+                "tchau", "reconhecimento facial", "face id", "desbloquear", "travar", "bloquear"
+            )
+            if (basicWords.any { q.contains(it) }) return true
+            return Regex("""^\s*\d+\s*([+\-*/x]|mais|menos|vezes|dividido)\s*\d+\s*$""").containsMatchIn(q)
         }
     }
 }

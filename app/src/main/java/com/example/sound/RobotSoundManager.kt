@@ -21,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -124,7 +125,7 @@ class RobotSoundManager(private val context: Context) : TextToSpeech.OnInitListe
             } ?: ptVoices.firstOrNull()
 
             dominantNexusCharonVoice = ptVoices.firstOrNull { voice ->
-                voice.name.lowercase().contains("charon")
+                voice.name.lowercase().contains("orus")
             } ?: ptVoices.firstOrNull { voice ->
                 val n = voice.name.lowercase()
                 n.contains("wavenet-b") || n.contains("neural2-b") || n.contains("pt-br-x-d-local") || n.contains("pt-br-x-b-local")
@@ -164,11 +165,7 @@ class RobotSoundManager(private val context: Context) : TextToSpeech.OnInitListe
         activeGeminiVoiceId = geminiId
         selectedVoiceName = GeminiTtsEngine.labelFor(persona, geminiId)
 
-        voicePitch = when (persona) {
-            AssistantPersona.ORBY -> 1.0f
-            AssistantPersona.NEXUS -> 0.95f
-            AssistantPersona.AURORA -> 1.0f
-        }
+        voicePitch = 1.0f
         voiceSpeed = 1.0f
 
         applyFallbackTtsVoiceForPersona(persona)
@@ -184,7 +181,7 @@ class RobotSoundManager(private val context: Context) : TextToSpeech.OnInitListe
         fallbackVoice?.let { tts?.voice = it }
         val fallbackPitch = when (persona) {
             AssistantPersona.ORBY -> 1.12f
-            AssistantPersona.NEXUS -> 0.85f
+            AssistantPersona.NEXUS -> 0.98f
             AssistantPersona.AURORA -> 1.06f
         }
         tts?.setPitch(fallbackPitch)
@@ -353,28 +350,92 @@ class RobotSoundManager(private val context: Context) : TextToSpeech.OnInitListe
 
         if (useGeminiVoices) {
             activeSpeechJob = scope.launch {
-                val ttsResult = GeminiTtsEngine.synthesizeSpeech(
-                    text = cleanSpeechText,
-                    persona = personaSnapshot,
-                    voiceId = geminiVoiceSnapshot,
-                    emotion = emotion
-                )
-                if (!isActive || token != speechTokenGenerator.get()) return@launch
-
-                val audio = ttsResult.getOrNull()
-                if (audio != null && audio.bytes.isNotEmpty()) {
-                    playGeneratedGeminiAudio(
-                        audio = audio,
-                        token = token,
-                        onStart = onStart,
-                        onLiveAmplitude = onLiveAmplitude,
-                        onDone = onDone
+                val sentencePair = splitLeadingSentenceForFastStart(cleanSpeechText)
+                if (sentencePair == null) {
+                    val ttsResult = GeminiTtsEngine.synthesizeSpeech(
+                        text = cleanSpeechText,
+                        persona = personaSnapshot,
+                        voiceId = geminiVoiceSnapshot,
+                        emotion = emotion
                     )
-                    return@launch
+                    if (!isActive || token != speechTokenGenerator.get()) return@launch
+
+                    val audio = ttsResult.getOrNull()
+                    if (audio != null && audio.bytes.isNotEmpty()) {
+                        playGeneratedGeminiAudio(
+                            audio = audio,
+                            token = token,
+                            onStart = onStart,
+                            onLiveAmplitude = onLiveAmplitude,
+                            onDone = onDone
+                        )
+                        return@launch
+                    }
+
+                    Log.w(TAG, "Gemini TTS indisponível; usando fallback local: ${ttsResult.exceptionOrNull()?.message}")
+                } else {
+                    val (firstChunk, restChunk) = sentencePair
+                    val firstDeferred = async {
+                        GeminiTtsEngine.synthesizeSpeech(
+                            text = firstChunk,
+                            persona = personaSnapshot,
+                            voiceId = geminiVoiceSnapshot,
+                            emotion = emotion
+                        )
+                    }
+                    val restDeferred = async {
+                        GeminiTtsEngine.synthesizeSpeech(
+                            text = restChunk,
+                            persona = personaSnapshot,
+                            voiceId = geminiVoiceSnapshot,
+                            emotion = emotion
+                        )
+                    }
+
+                    val firstAudio = firstDeferred.await().getOrNull()
+                    if (!isActive || token != speechTokenGenerator.get()) {
+                        restDeferred.cancel()
+                        return@launch
+                    }
+
+                    if (firstAudio != null && firstAudio.bytes.isNotEmpty()) {
+                        var startedNotified = false
+                        playGeneratedGeminiAudio(
+                            audio = firstAudio,
+                            token = token,
+                            onStart = {
+                                if (!startedNotified) {
+                                    startedNotified = true
+                                    onStart?.invoke()
+                                }
+                            },
+                            onLiveAmplitude = onLiveAmplitude,
+                            onDone = null
+                        )
+                        if (!isActive || token != speechTokenGenerator.get()) return@launch
+
+                        val restAudio = restDeferred.await().getOrNull()
+                        if (!isActive || token != speechTokenGenerator.get()) return@launch
+                        if (restAudio != null && restAudio.bytes.isNotEmpty()) {
+                            playGeneratedGeminiAudio(
+                                audio = restAudio,
+                                token = token,
+                                onStart = null,
+                                onLiveAmplitude = onLiveAmplitude,
+                                onDone = onDone
+                            )
+                        } else {
+                            withContext(Dispatchers.Main) {
+                                if (token == speechTokenGenerator.get()) onDone?.invoke()
+                            }
+                        }
+                        return@launch
+                    } else {
+                        restDeferred.cancel()
+                    }
                 }
 
                 // Fallback transparente para TTS local apenas se a síntese Gemini estiver indisponível (ex.: sem rede)
-                Log.w(TAG, "Gemini TTS indisponível; usando fallback local: ${ttsResult.exceptionOrNull()?.message}")
                 if (token == speechTokenGenerator.get()) {
                     withContext(Dispatchers.Main) {
                         speakWithSystemTtsFallback(
@@ -401,6 +462,15 @@ class RobotSoundManager(private val context: Context) : TextToSpeech.OnInitListe
             onLiveAmplitude = onLiveAmplitude,
             onDone = onDone
         )
+    }
+
+    private fun splitLeadingSentenceForFastStart(text: String): Pair<String, String>? {
+        if (text.length < 85) return null
+        val match = Regex("""^(.{22,165}?[.!?])(?:\s+(.+))$""").find(text) ?: return null
+        val first = match.groupValues[1].trim()
+        val rest = match.groupValues[2].trim()
+        if (first.isBlank() || rest.length < 18) return null
+        return first to rest
     }
 
     private suspend fun playGeneratedGeminiAudio(
@@ -549,7 +619,7 @@ class RobotSoundManager(private val context: Context) : TextToSpeech.OnInitListe
 
             // Aguarda um instante curto para o buffer final soar até o último fonema
             if (token == speechTokenGenerator.get()) {
-                kotlinx.coroutines.delay(140)
+                kotlinx.coroutines.delay(40)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Erro durante reprodução PCM Gemini TTS: ${e.message}")

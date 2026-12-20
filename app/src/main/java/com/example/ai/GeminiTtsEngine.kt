@@ -35,26 +35,26 @@ data class GeneratedGeminiAudio(
 /**
  * Síntese de Voz Neural Nativa com Gemini 3.1 Flash TTS Preview via Firebase AI Logic.
  * Gera áudio humano e expressivo com vozes oficiais do Gemini combinando com a personalidade
- * de Orby (Puck), Nexus (Charon) e Aurora (Aoede), sem depender da voz robótica do aparelho.
+ * de Orby (Puck), Nexus (Orus) e Aurora (Aoede), sem depender da voz robótica do aparelho.
  */
 object GeminiTtsEngine {
 
     val AVAILABLE_VOICES = listOf(
         GeminiVoiceOption("Puck", "Puck • Alegre", "Voz animada, leve e divertida"),
+        GeminiVoiceOption("Orus", "Orus • Sério", "Voz masculina madura, equilibrada e calma"),
         GeminiVoiceOption("Charon", "Charon • Grave", "Voz grave, tática e firme"),
         GeminiVoiceOption("Aoede", "Aoede • Natural", "Voz feminina natural, serena e acolhedora"),
         GeminiVoiceOption("Fenrir", "Fenrir • Forte", "Voz masculina expressiva e intensa"),
         GeminiVoiceOption("Kore", "Kore • Clara", "Voz feminina firme e nítida"),
         GeminiVoiceOption("Leda", "Leda • Jovem", "Voz feminina jovem e vibrante"),
-        GeminiVoiceOption("Zephyr", "Zephyr • Suave", "Voz feminina brilhante e fluida"),
-        GeminiVoiceOption("Orus", "Orus • Sério", "Voz masculina madura e calma")
+        GeminiVoiceOption("Zephyr", "Zephyr • Suave", "Voz feminina brilhante e fluida")
     )
 
     private val modelCache = ConcurrentHashMap<String, GenerativeModel>()
 
     fun defaultVoiceFor(persona: AssistantPersona): String = when (persona) {
         AssistantPersona.ORBY -> "Puck"
-        AssistantPersona.NEXUS -> "Charon"
+        AssistantPersona.NEXUS -> "Orus"
         AssistantPersona.AURORA -> "Aoede"
     }
 
@@ -91,7 +91,7 @@ object GeminiTtsEngine {
             AssistantPersona.ORBY ->
                 "Voz masculina jovem, simpática, brincalhona, expressiva e calorosa de companheiro inteligente em português do Brasil natural."
             AssistantPersona.NEXUS ->
-                "Voz masculina grave, profunda, calma, firme e tática ao estilo JARVIS, com dicção impecável e natural em português do Brasil."
+                "Voz masculina madura, equilibrada, calma, firme e tática, com dicção natural e clara em português do Brasil, sem exagero no grave."
             AssistantPersona.AURORA ->
                 "Voz feminina natural, madura, gentil, curiosa e leve, com entonação humana tranquila e espontânea em português do Brasil."
         }
@@ -111,21 +111,11 @@ object GeminiTtsEngine {
                 "Entonação natural, fluida e conversacional."
         }
 
-        val ttsPrompt = """
-            Synthesize speech in Brazilian Portuguese ONLY for the exact text under TRANSCRIPT. Do not read headers, labels, or directions aloud.
-
-            ### AUDIO PROFILE:
-            - Language: Portuguese (Brazil)
-            - Personality & Style: $personaStyle
-            - Delivery: $emotionTone
-
-            ### TRANSCRIPT:
-            $cleanText
-        """.trimIndent()
+        val ttsPrompt = "Fale em português do Brasil com $personaStyle $emotionTone Texto exato:\n$cleanText"
 
         try {
             val model = getOrCreateModel(voiceId)
-            val response = withTimeout(25_000L) {
+            val response = withTimeout(15_000L) {
                 model.generateContent(ttsPrompt)
             }
             val audioPart = response.inlineDataParts.firstOrNull {

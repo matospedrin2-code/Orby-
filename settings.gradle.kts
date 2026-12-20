@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Orby"
+rootProject.name = "Vorqen"
 
 include(":app")

@@ -54,10 +54,15 @@ data class JarvisFaceSecurityState(
     val referencePortraitBitmap: Bitmap? = null,
     val lastDistance: Float? = null,
     val statusBannerText: String = "STATUS: CADASTRE SUA FOTO DE REFERÊNCIA",
-    val jarvisResponseText: String = "Sistema J.A.R.V.I.S. pronto. Cadastre uma foto nítida do seu rosto ou capture pela câmera para verificação local.",
+    val activeAssistantName: String = "Orby",
+    val jarvisResponseText: String = "Sistema de segurança facial de Orby pronto. Cadastre uma foto nítida do seu rosto ou capture pela câmera para verificação local.",
     val isQueryingGemini: Boolean = false,
     val lastErrorMessage: String? = null,
-    val lastConfirmedTimestamp: Long = 0L
+    val lastConfirmedTimestamp: Long = 0L,
+    val firstSetupCompleted: Boolean = false,
+    val isManuallyLocked: Boolean = false,
+    val isInactivityRestricted: Boolean = false,
+    val lastActiveTimestampMs: Long = 0L
 )
 
 data class ConfirmationStepOutcome(
@@ -86,17 +91,36 @@ class LocalFaceSecurityManager(private val context: Context) {
     @Volatile
     private var lastDeniedAlertTimestamp: Long = 0L
 
+    @Volatile
+    private var lastPersistedActivityMs: Long = 0L
+
     private val _state = MutableStateFlow(loadInitialState())
     val state: StateFlow<JarvisFaceSecurityState> = _state.asStateFlow()
 
     var onUnlockedByFace: ((userName: String) -> Unit)? = null
     var onUnknownFaceDenied: (() -> Unit)? = null
 
-    private fun loadInitialState(): JarvisFaceSecurityState {
+    private fun loadInitialState(nowMs: Long = System.currentTimeMillis()): JarvisFaceSecurityState {
         val savedName = prefs.getString(KEY_USER_NAME, DEFAULT_USER_NAME)?.ifBlank { DEFAULT_USER_NAME }
             ?: DEFAULT_USER_NAME
         val savedTolerance = prefs.getFloat(KEY_TOLERANCE, DEFAULT_TOLERANCE).coerceIn(0.20f, 0.85f)
         val savedRequiredFrames = prefs.getInt(KEY_REQUIRED_FRAMES, DEFAULT_REQUIRED_FRAMES).coerceIn(2, 12)
+        val firstSetupDone = prefs.getBoolean(KEY_FIRST_SETUP_COMPLETED, false)
+        val manuallyLocked = prefs.getBoolean(KEY_MANUALLY_LOCKED, false)
+        var lastActiveMs = prefs.getLong(KEY_LAST_ACTIVE_MS, 0L)
+        if (lastActiveMs <= 0L) {
+            lastActiveMs = nowMs
+            prefs.edit().putLong(KEY_LAST_ACTIVE_MS, lastActiveMs).apply()
+        }
+        lastPersistedActivityMs = lastActiveMs
+
+        val exceeded24h = firstSetupDone && evaluateInactivityExceeded(lastActiveMs, nowMs)
+        val inactivityRestricted = !manuallyLocked && firstSetupDone &&
+            (prefs.getBoolean(KEY_INACTIVITY_RESTRICTED, false) || exceeded24h)
+        if (exceeded24h) {
+            prefs.edit().putBoolean(KEY_INACTIVITY_RESTRICTED, true).apply()
+        }
+
         val descriptor = loadSavedDescriptor()
         referenceDescriptor = descriptor
         val portrait = if (referencePortraitFile.exists()) {
@@ -109,11 +133,16 @@ class LocalFaceSecurityManager(private val context: Context) {
             null
         }
         val hasRef = descriptor != null
-        val banner = if (hasRef) {
-            "STATUS: TRAVADO ($savedName)"
-        } else {
-            "STATUS: CADASTRE SUA FOTO DE REFERÊNCIA"
-        }
+        val banner = buildStatusBanner(
+            hasRef = hasRef,
+            isUnlocked = false,
+            isScanning = false,
+            userName = savedName,
+            hits = 0,
+            required = savedRequiredFrames,
+            isManuallyLocked = manuallyLocked,
+            isInactivityRestricted = inactivityRestricted
+        )
         return JarvisFaceSecurityState(
             hasReferenceFace = hasRef,
             userName = savedName,
@@ -121,9 +150,17 @@ class LocalFaceSecurityManager(private val context: Context) {
             requiredFrames = savedRequiredFrames,
             isUnlocked = false,
             isScanningActive = false,
-            status = if (hasRef) FaceSecurityStatus.LOCKED else FaceSecurityStatus.UNCONFIGURED,
+            status = when {
+                !hasRef -> FaceSecurityStatus.UNCONFIGURED
+                manuallyLocked -> FaceSecurityStatus.LOCKED
+                else -> FaceSecurityStatus.LOCKED
+            },
             referencePortraitBitmap = portrait,
-            statusBannerText = banner
+            statusBannerText = banner,
+            firstSetupCompleted = firstSetupDone,
+            isManuallyLocked = manuallyLocked,
+            isInactivityRestricted = inactivityRestricted,
+            lastActiveTimestampMs = lastActiveMs
         )
     }
 
@@ -167,8 +204,89 @@ class LocalFaceSecurityManager(private val context: Context) {
                         isScanning = active,
                         userName = current.userName,
                         hits = current.confirmationHits,
-                        required = current.requiredFrames
+                        required = current.requiredFrames,
+                        isManuallyLocked = current.isManuallyLocked,
+                        isInactivityRestricted = current.isInactivityRestricted
                     )
+                )
+            }
+        }
+    }
+
+    fun markFirstSetupCompleted(nowMs: Long = System.currentTimeMillis()) {
+        synchronized(stateLock) {
+            prefs.edit()
+                .putBoolean(KEY_FIRST_SETUP_COMPLETED, true)
+                .putLong(KEY_LAST_ACTIVE_MS, nowMs)
+                .apply()
+            lastPersistedActivityMs = nowMs
+            _state.update {
+                it.copy(
+                    firstSetupCompleted = true,
+                    lastActiveTimestampMs = nowMs
+                )
+            }
+        }
+    }
+
+    fun recordUserActivity(nowMs: Long = System.currentTimeMillis()) {
+        val st = _state.value
+        if (st.isManuallyLocked || st.isInactivityRestricted) return
+        if (nowMs - lastPersistedActivityMs >= 30_000L) {
+            lastPersistedActivityMs = nowMs
+            prefs.edit().putLong(KEY_LAST_ACTIVE_MS, nowMs).apply()
+        }
+        _state.update { it.copy(lastActiveTimestampMs = nowMs) }
+    }
+
+    /**
+     * Verifica se o usuário ficou 24h+ sem usar o aplicativo.
+     * Caso positivo (e não esteja travado manualmente), ativa o modo básico em segundo plano.
+     */
+    fun checkInactivityPolicy(nowMs: Long = System.currentTimeMillis()): Boolean {
+        synchronized(stateLock) {
+            val st = _state.value
+            if (!st.firstSetupCompleted || st.isManuallyLocked || st.isInactivityRestricted) {
+                return st.isInactivityRestricted
+            }
+            if (evaluateInactivityExceeded(st.lastActiveTimestampMs, nowMs)) {
+                prefs.edit().putBoolean(KEY_INACTIVITY_RESTRICTED, true).apply()
+                _state.update { current ->
+                    current.copy(
+                        isInactivityRestricted = true,
+                        isUnlocked = false,
+                        confirmationHits = 0,
+                        statusBannerText = buildStatusBanner(
+                            hasRef = current.hasReferenceFace,
+                            isUnlocked = false,
+                            isScanning = current.isScanningActive,
+                            userName = current.userName,
+                            hits = 0,
+                            required = current.requiredFrames,
+                            isManuallyLocked = false,
+                            isInactivityRestricted = true
+                        )
+                    )
+                }
+                return true
+            }
+            return false
+        }
+    }
+
+    internal fun setLastActiveTimestampForTest(timestampMs: Long) {
+        synchronized(stateLock) {
+            lastPersistedActivityMs = timestampMs
+            prefs.edit()
+                .putBoolean(KEY_FIRST_SETUP_COMPLETED, true)
+                .putLong(KEY_LAST_ACTIVE_MS, timestampMs)
+                .putBoolean(KEY_INACTIVITY_RESTRICTED, false)
+                .apply()
+            _state.update {
+                it.copy(
+                    firstSetupCompleted = true,
+                    isInactivityRestricted = false,
+                    lastActiveTimestampMs = timestampMs
                 )
             }
         }
@@ -288,14 +406,20 @@ class LocalFaceSecurityManager(private val context: Context) {
     }
 
     /**
-     * Trava novamente o sistema (equivalente à tecla 'L' no script J.A.R.V.I.S.).
+     * Trava o sistema por solicitação explícita do usuário (exige reconhecimento facial para desbloquear).
      */
     fun lockSystem(): Boolean {
         synchronized(stateLock) {
-            val hadUnlocked = _state.value.isUnlocked
+            val hadUnlocked = _state.value.isUnlocked || !_state.value.isManuallyLocked
+            prefs.edit()
+                .putBoolean(KEY_MANUALLY_LOCKED, true)
+                .putBoolean(KEY_FIRST_SETUP_COMPLETED, true)
+                .apply()
             _state.update { current ->
                 current.copy(
                     isUnlocked = false,
+                    isManuallyLocked = true,
+                    firstSetupCompleted = true,
                     confirmationHits = 0,
                     lastDistance = null,
                     detectedBoxes = emptyList(),
@@ -310,9 +434,15 @@ class LocalFaceSecurityManager(private val context: Context) {
                         isScanning = current.isScanningActive,
                         userName = current.userName,
                         hits = 0,
-                        required = current.requiredFrames
+                        required = current.requiredFrames,
+                        isManuallyLocked = true,
+                        isInactivityRestricted = current.isInactivityRestricted
                     ),
-                    jarvisResponseText = "Sistema bloqueado. Aguardando nova confirmação facial."
+                    jarvisResponseText = if (current.hasReferenceFace) {
+                        "Sistema bloqueado por sua solicitação. Somente seu rosto desbloqueará o acesso."
+                    } else {
+                        "Sistema bloqueado. Cadastre e confirme seu rosto para desbloquear."
+                    }
                 )
             }
             return hadUnlocked
@@ -359,6 +489,24 @@ class LocalFaceSecurityManager(private val context: Context) {
 
     fun setLastError(errorMessage: String?) {
         _state.update { it.copy(lastErrorMessage = errorMessage) }
+    }
+
+    fun setActiveAssistantName(assistantName: String) {
+        val clean = assistantName.trim().ifBlank { "Orby" }
+        _state.update { current ->
+            val updatedResponse = if (
+                current.jarvisResponseText.contains("pronto. Cadastre uma foto") ||
+                current.jarvisResponseText.contains("Sistema de segurança facial")
+            ) {
+                "Sistema de segurança facial de $clean pronto. Cadastre uma foto nítida do seu rosto ou capture pela câmera para verificação local."
+            } else {
+                current.jarvisResponseText
+            }
+            current.copy(
+                activeAssistantName = clean,
+                jarvisResponseText = updatedResponse
+            )
+        }
     }
 
     /**
@@ -441,9 +589,20 @@ class LocalFaceSecurityManager(private val context: Context) {
 
             if (outcome.becameUnlockedThisFrame) {
                 unlockedUserName = latest.userName
+                lastPersistedActivityMs = nowMs
+                prefs.edit()
+                    .putBoolean(KEY_FIRST_SETUP_COMPLETED, true)
+                    .putBoolean(KEY_MANUALLY_LOCKED, false)
+                    .putBoolean(KEY_INACTIVITY_RESTRICTED, false)
+                    .putLong(KEY_LAST_ACTIVE_MS, nowMs)
+                    .apply()
             }
 
             _state.update { st ->
+                val newFirstDone = if (outcome.becameUnlockedThisFrame) true else st.firstSetupCompleted
+                val newManualLock = if (outcome.becameUnlockedThisFrame) false else st.isManuallyLocked
+                val newInactivity = if (outcome.becameUnlockedThisFrame) false else st.isInactivityRestricted
+                val newActiveMs = if (outcome.becameUnlockedThisFrame) nowMs else st.lastActiveTimestampMs
                 st.copy(
                     livePreviewBitmap = previewCopy,
                     detectedBoxes = boxes,
@@ -451,6 +610,10 @@ class LocalFaceSecurityManager(private val context: Context) {
                     confirmationHits = outcome.newHits,
                     isUnlocked = outcome.isUnlocked,
                     status = nextStatus,
+                    firstSetupCompleted = newFirstDone,
+                    isManuallyLocked = newManualLock,
+                    isInactivityRestricted = newInactivity,
+                    lastActiveTimestampMs = newActiveMs,
                     lastConfirmedTimestamp = if (outcome.becameUnlockedThisFrame) nowMs else st.lastConfirmedTimestamp,
                     statusBannerText = buildStatusBanner(
                         hasRef = true,
@@ -458,7 +621,9 @@ class LocalFaceSecurityManager(private val context: Context) {
                         isScanning = st.isScanningActive,
                         userName = st.userName,
                         hits = outcome.newHits,
-                        required = st.requiredFrames
+                        required = st.requiredFrames,
+                        isManuallyLocked = newManualLock,
+                        isInactivityRestricted = newInactivity
                     )
                 )
             }
@@ -503,12 +668,27 @@ class LocalFaceSecurityManager(private val context: Context) {
             lastDeniedAlertTimestamp = outcome.updatedLastDeniedAlertMs
             if (outcome.becameUnlockedThisFrame) {
                 unlockedUser = latest.userName
+                lastPersistedActivityMs = nowMs
+                prefs.edit()
+                    .putBoolean(KEY_FIRST_SETUP_COMPLETED, true)
+                    .putBoolean(KEY_MANUALLY_LOCKED, false)
+                    .putBoolean(KEY_INACTIVITY_RESTRICTED, false)
+                    .putLong(KEY_LAST_ACTIVE_MS, nowMs)
+                    .apply()
             }
             _state.update { st ->
+                val newFirstDone = if (outcome.becameUnlockedThisFrame) true else st.firstSetupCompleted
+                val newManualLock = if (outcome.becameUnlockedThisFrame) false else st.isManuallyLocked
+                val newInactivity = if (outcome.becameUnlockedThisFrame) false else st.isInactivityRestricted
+                val newActiveMs = if (outcome.becameUnlockedThisFrame) nowMs else st.lastActiveTimestampMs
                 st.copy(
                     confirmationHits = outcome.newHits,
                     isUnlocked = outcome.isUnlocked,
                     lastDistance = if (hasFace) dist else null,
+                    firstSetupCompleted = newFirstDone,
+                    isManuallyLocked = newManualLock,
+                    isInactivityRestricted = newInactivity,
+                    lastActiveTimestampMs = newActiveMs,
                     status = when {
                         outcome.isUnlocked -> FaceSecurityStatus.AUTHORIZED
                         hasFace && !authorized -> FaceSecurityStatus.DENIED
@@ -520,7 +700,9 @@ class LocalFaceSecurityManager(private val context: Context) {
                         isScanning = st.isScanningActive,
                         userName = st.userName,
                         hits = outcome.newHits,
-                        required = st.requiredFrames
+                        required = st.requiredFrames,
+                        isManuallyLocked = newManualLock,
+                        isInactivityRestricted = newInactivity
                     )
                 )
             }
@@ -648,12 +830,26 @@ class LocalFaceSecurityManager(private val context: Context) {
         private const val KEY_USER_NAME = "reference_user_name"
         private const val KEY_TOLERANCE = "face_match_tolerance"
         private const val KEY_REQUIRED_FRAMES = "face_required_frames"
+        private const val KEY_FIRST_SETUP_COMPLETED = "first_setup_completed"
+        private const val KEY_MANUALLY_LOCKED = "is_manually_locked"
+        private const val KEY_INACTIVITY_RESTRICTED = "is_inactivity_restricted"
+        private const val KEY_LAST_ACTIVE_MS = "last_active_timestamp_ms"
 
         const val DEFAULT_USER_NAME = "Senhor"
         const val DEFAULT_TOLERANCE = 0.50f
         const val DEFAULT_REQUIRED_FRAMES = 6
         const val DENIED_SPEECH_COOLDOWN_MS = 5000L
+        const val INACTIVITY_THRESHOLD_MS = 24L * 60L * 60L * 1000L // 1 dia inteiro (24 horas)
         private const val DESCRIPTOR_GRID = 20
+
+        fun evaluateInactivityExceeded(
+            lastActiveMs: Long,
+            nowMs: Long,
+            thresholdMs: Long = INACTIVITY_THRESHOLD_MS
+        ): Boolean {
+            if (lastActiveMs <= 0L) return false
+            return (nowMs - lastActiveMs) >= thresholdMs
+        }
 
         fun buildStatusBanner(
             hasRef: Boolean,
@@ -661,10 +857,17 @@ class LocalFaceSecurityManager(private val context: Context) {
             isScanning: Boolean,
             userName: String,
             hits: Int,
-            required: Int
+            required: Int,
+            isManuallyLocked: Boolean = false,
+            isInactivityRestricted: Boolean = false
         ): String = when {
+            !hasRef && isManuallyLocked -> "STATUS: BLOQUEADO • CADASTRE SEU ROSTO"
             !hasRef -> "STATUS: CADASTRE SUA FOTO DE REFERÊNCIA"
             isUnlocked -> "STATUS: DESBLOQUEADO ($userName) | Mandar comando | Travar"
+            isManuallyLocked && isScanning -> "STATUS: BLOQUEADO • ESCANEANDO ($hits/$required)"
+            isManuallyLocked -> "STATUS: BLOQUEADO ($userName) • EXIGE ROSTO"
+            isInactivityRestricted && isScanning -> "STATUS: MODO BÁSICO (24h+) • ESCANEANDO ($hits/$required)"
+            isInactivityRestricted -> "STATUS: MODO BÁSICO (24h+ INATIVO)"
             isScanning -> "STATUS: ESCANEANDO ($hits/$required)"
             else -> "STATUS: TRAVADO ($userName)"
         }

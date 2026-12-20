@@ -17,10 +17,10 @@ import org.robolectric.annotation.Config
 class ExampleRobolectricTest {
 
     @Test
-    fun `read string from context matches Orby`() {
+    fun `read string from context matches Vorqen`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val appName = context.getString(R.string.app_name)
-        assertEquals("Orby", appName)
+        assertEquals("Vorqen", appName)
     }
 
     @Test
@@ -111,10 +111,10 @@ class ExampleRobolectricTest {
     @Test
     fun `verify gemini tts voice defaults match each assistant personality`() {
         assertEquals("Puck", com.example.ai.GeminiTtsEngine.defaultVoiceFor(com.example.model.AssistantPersona.ORBY))
-        assertEquals("Charon", com.example.ai.GeminiTtsEngine.defaultVoiceFor(com.example.model.AssistantPersona.NEXUS))
+        assertEquals("Orus", com.example.ai.GeminiTtsEngine.defaultVoiceFor(com.example.model.AssistantPersona.NEXUS))
         assertEquals("Aoede", com.example.ai.GeminiTtsEngine.defaultVoiceFor(com.example.model.AssistantPersona.AURORA))
         assertTrue(com.example.ai.GeminiTtsEngine.AVAILABLE_VOICES.any { it.id == "Puck" })
-        assertTrue(com.example.ai.GeminiTtsEngine.AVAILABLE_VOICES.any { it.id == "Charon" })
+        assertTrue(com.example.ai.GeminiTtsEngine.AVAILABLE_VOICES.any { it.id == "Orus" })
         assertTrue(com.example.ai.GeminiTtsEngine.AVAILABLE_VOICES.any { it.id == "Aoede" })
     }
 
@@ -209,5 +209,62 @@ class ExampleRobolectricTest {
         val savedReminders = memory.consultarLembretes()
         assertEquals("ciano", savedFacts["cor favorita"])
         assertTrue(savedReminders.contains("revisar projetos"))
+    }
+
+    @Test
+    fun `verify first launch explicit lock and 24h inactivity basic vs precise policies`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.getSharedPreferences("jarvis_face_security_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+
+        val initialManager = com.example.vision.LocalFaceSecurityManager(context)
+        assertEquals(false, initialManager.state.value.firstSetupCompleted)
+        assertEquals(false, initialManager.state.value.isManuallyLocked)
+        assertEquals(false, initialManager.state.value.isInactivityRestricted)
+
+        // Simula conclusão no primeiro acesso via reconhecimento facial
+        val ref = FloatArray(1200) { 0.4f }
+        initialManager.registerReferenceDescriptorForTest(ref, "Senhor")
+        repeat(6) { step ->
+            initialManager.applyObservationForTest(
+                hasFace = true,
+                candidateDescriptor = ref,
+                nowMs = 1_000_000L + step * 350L
+            )
+        }
+        assertTrue(initialManager.state.value.firstSetupCompleted)
+
+        // Bloqueio explícito persiste após recriar o gerenciador e só desbloqueia com o rosto
+        initialManager.lockSystem()
+        val reloadedLocked = com.example.vision.LocalFaceSecurityManager(context)
+        assertTrue(reloadedLocked.state.value.isManuallyLocked)
+        assertEquals(false, reloadedLocked.state.value.isUnlocked)
+        reloadedLocked.setScanningActive(true)
+        repeat(6) { step ->
+            reloadedLocked.applyObservationForTest(
+                hasFace = true,
+                candidateDescriptor = ref,
+                nowMs = 2_000_000L + step * 350L
+            )
+        }
+        assertEquals(false, reloadedLocked.state.value.isManuallyLocked)
+        assertTrue(reloadedLocked.state.value.isUnlocked)
+
+        // Inatividade de 24 horas ativa Modo Básico sem travar comandos simples, exigindo rosto nos precisos
+        val baseTime = 10_000_000L
+        reloadedLocked.setLastActiveTimestampForTest(baseTime)
+        assertEquals(false, reloadedLocked.checkInactivityPolicy(baseTime + 23L * 60L * 60L * 1000L))
+        assertTrue(reloadedLocked.checkInactivityPolicy(baseTime + 24L * 60L * 60L * 1000L))
+        assertTrue(reloadedLocked.state.value.isInactivityRestricted)
+
+        // Verifica filtros de modo básico vs preciso e bloqueio explícito
+        assertTrue(com.example.viewmodel.RobotViewModel.isExplicitLockCommand("bloquear sistema"))
+        assertTrue(com.example.viewmodel.RobotViewModel.isExplicitLockCommand("travar"))
+        assertTrue(com.example.viewmodel.RobotViewModel.isBasicAllowedIn24hStandby("oi tudo bem"))
+        assertTrue(com.example.viewmodel.RobotViewModel.isBasicAllowedIn24hStandby("que horas são"))
+        assertEquals(false, com.example.viewmodel.RobotViewModel.isBasicAllowedIn24hStandby("enviar email para equipe"))
+        assertEquals(false, com.example.viewmodel.RobotViewModel.isBasicAllowedIn24hStandby("pesquise sobre física quântica"))
     }
 }

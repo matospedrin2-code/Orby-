@@ -1,6 +1,26 @@
 package com.example.ui.components
 
 import android.graphics.Paint
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -43,6 +63,7 @@ import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Minimize
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -52,6 +73,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,10 +83,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -80,6 +108,7 @@ import com.example.ui.theme.OrbosEmerald
 import com.example.ui.theme.SpaceGroteskFontFamily
 import com.example.vision.FaceSecurityStatus
 import com.example.vision.JarvisFaceSecurityState
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 private val JarvisAuthorizedGreen = Color(0xFF00FF78)
@@ -94,6 +123,7 @@ private val JarvisScanningAmber = Color(0xFFFFD05A)
 @Composable
 fun JarvisFaceSecurityWindow(
     securityState: JarvisFaceSecurityState,
+    assistantName: String = securityState.activeAssistantName,
     accentColor: Color,
     onPickReferencePhoto: () -> Unit,
     onCaptureCurrentCameraFace: () -> Unit,
@@ -106,21 +136,80 @@ fun JarvisFaceSecurityWindow(
     onMinimize: () -> Unit,
     onClose: () -> Unit
 ) {
+    val resolvedAssistantName = assistantName.trim().ifBlank { "Orby" }
     var userNameDraft by remember(securityState.userName) { mutableStateOf(securityState.userName) }
     var commandDraft by remember { mutableStateOf("") }
+    val canDismiss = !securityState.isManuallyLocked
 
-    val statusColor = when {
+    val rawTargetColor = when {
         securityState.isUnlocked -> JarvisAuthorizedGreen
+        securityState.isManuallyLocked -> JarvisDeniedRedOrange
         securityState.status == FaceSecurityStatus.DENIED -> JarvisDeniedRedOrange
-        securityState.isScanningActive -> JarvisScanningAmber
+        securityState.isScanningActive || securityState.isInactivityRestricted -> JarvisScanningAmber
         else -> accentColor
     }
+    val statusColor by animateColorAsState(
+        targetValue = rawTargetColor,
+        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+        label = "faceStatusColor"
+    )
+
+    val targetProgress = if (securityState.requiredFrames > 0) {
+        (securityState.confirmationHits.toFloat() / securityState.requiredFrames.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    val smoothHitProgress by animateFloatAsState(
+        targetValue = if (securityState.isUnlocked) 1f else targetProgress,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "faceHitProgress"
+    )
+
+    // Animação fluida de celebração ao desbloquear pelo reconhecimento facial
+    val unlockBurst = remember { Animatable(0f) }
+    var showUnlockCelebration by remember { mutableStateOf(securityState.isUnlocked) }
+    var previousUnlocked by remember { mutableStateOf(securityState.isUnlocked) }
+
+    LaunchedEffect(securityState.isUnlocked) {
+        if (securityState.isUnlocked && !previousUnlocked) {
+            showUnlockCelebration = true
+            unlockBurst.snapTo(0f)
+            unlockBurst.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 820, easing = FastOutSlowInEasing)
+            )
+            delay(1350)
+            showUnlockCelebration = false
+        } else if (!securityState.isUnlocked) {
+            showUnlockCelebration = false
+            unlockBurst.snapTo(0f)
+        }
+        previousUnlocked = securityState.isUnlocked
+    }
+
+    val scanInfinite = rememberInfiniteTransition(label = "faceScanReticle")
+    val scanSweepY by scanInfinite.animateFloat(
+        initialValue = 0.08f,
+        targetValue = 0.92f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1550, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "scanSweepY"
+    )
+    val reticleRotation by scanInfinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(4200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "reticleRotation"
+    )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.56f))
-            .clickable { onMinimize() }
+            .background(Color.Black.copy(alpha = if (securityState.isManuallyLocked) 0.86f else 0.56f))
+            .clickable(enabled = canDismiss) { onMinimize() }
             .testTag("jarvis_security_window"),
         contentAlignment = Alignment.Center
     ) {
@@ -151,22 +240,41 @@ fun JarvisFaceSecurityWindow(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(statusColor.copy(alpha = 0.18f))
-                            .border(1.5.dp, statusColor, CircleShape),
+                            .size(38.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = if (securityState.isUnlocked) Icons.Default.LockOpen else Icons.Default.Shield,
-                            contentDescription = "Segurança Facial J.A.R.V.I.S.",
-                            tint = statusColor,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            drawCircle(
+                                color = statusColor.copy(alpha = 0.18f),
+                                style = Stroke(width = 3.5f)
+                            )
+                            drawArc(
+                                color = statusColor,
+                                startAngle = -90f,
+                                sweepAngle = 360f * smoothHitProgress,
+                                useCenter = false,
+                                style = Stroke(width = 4.2f, cap = StrokeCap.Round)
+                            )
+                        }
+                        AnimatedContent(
+                            targetState = securityState.isUnlocked,
+                            transitionSpec = {
+                                (scaleIn(spring(dampingRatio = Spring.DampingRatioMediumBouncy)) + fadeIn())
+                                    .togetherWith(scaleOut() + fadeOut())
+                            },
+                            label = "lockHeaderIcon"
+                        ) { unlocked ->
+                            Icon(
+                                imageVector = if (unlocked) Icons.Default.LockOpen else Icons.Default.Shield,
+                                contentDescription = "Segurança Facial $resolvedAssistantName",
+                                tint = statusColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                     Column {
                         Text(
-                            text = "J.A.R.V.I.S. • Face ID Local",
+                            text = "$resolvedAssistantName • Face ID Local",
                             fontFamily = SpaceGroteskFontFamily,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
@@ -181,14 +289,52 @@ fun JarvisFaceSecurityWindow(
                         )
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    IconButton(onClick = onMinimize, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.Minimize, contentDescription = "Minimizar", tint = Color.White)
+                if (canDismiss) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(onClick = onMinimize, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.Minimize, contentDescription = "Minimizar", tint = Color.White)
+                        }
+                        IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = "Fechar", tint = Color.White)
+                        }
                     }
-                    IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Fechar", tint = Color.White)
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(JarvisDeniedRedOrange.copy(alpha = 0.22f))
+                            .border(1.dp, JarvisDeniedRedOrange.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                            .testTag("jarvis_hard_lock_badge")
+                    ) {
+                        Icon(Icons.Default.Lock, contentDescription = "Bloqueio Ativo", tint = JarvisDeniedRedOrange, modifier = Modifier.size(14.dp))
+                        Text("BLOQUEADO", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = JarvisDeniedRedOrange)
                     }
                 }
+            }
+
+            // Indicador contextual de ciclo de segurança (1º acesso / bloqueio manual / modo básico 24h)
+            val lifecycleHint = when {
+                securityState.isManuallyLocked -> "Bloqueio solicitado: só será liberado após confirmar seu rosto."
+                !securityState.firstSetupCompleted -> "1º acesso: configure seu reconhecimento facial local (só desta vez)."
+                securityState.isInactivityRestricted -> "Modo básico (24h+ sem uso): confirme seu rosto para ações precisas."
+                else -> null
+            }
+            if (lifecycleHint != null) {
+                Text(
+                    text = lifecycleHint,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = statusColor,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(statusColor.copy(alpha = 0.12f))
+                        .border(1.dp, statusColor.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                )
             }
 
             Column(
@@ -273,8 +419,89 @@ fun JarvisFaceSecurityWindow(
                         }
                     }
 
-                    // Desenho do HUD (desenhar_hud) sobre o frame
+                    // Desenho do HUD + Feixe Biométrico de Varredura + Onda de Desbloqueio
                     Canvas(modifier = Modifier.fillMaxSize()) {
+                        // Varredura ativa em 60fps enquanto escaneia
+                        if (securityState.isScanningActive && !securityState.isUnlocked) {
+                            val beamCenterY = size.height * scanSweepY
+                            drawRect(
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        statusColor.copy(alpha = 0.24f),
+                                        Color.Transparent
+                                    ),
+                                    startY = (beamCenterY - 46f).coerceAtLeast(0f),
+                                    endY = (beamCenterY + 46f).coerceAtMost(size.height)
+                                ),
+                                topLeft = Offset(0f, (beamCenterY - 46f).coerceAtLeast(0f)),
+                                size = Size(size.width, 92f)
+                            )
+                            drawLine(
+                                color = statusColor.copy(alpha = 0.85f),
+                                start = Offset(16f, beamCenterY),
+                                end = Offset(size.width - 16f, beamCenterY),
+                                strokeWidth = 2.5f
+                            )
+
+                            // Retícula orbital central de alinhamento
+                            val center = Offset(size.width / 2f, size.height / 2f)
+                            val reticleR = minOf(size.width, size.height) * 0.28f
+                            drawArc(
+                                color = statusColor.copy(alpha = 0.48f),
+                                startAngle = reticleRotation,
+                                sweepAngle = 75f,
+                                useCenter = false,
+                                topLeft = Offset(center.x - reticleR, center.y - reticleR),
+                                size = Size(reticleR * 2f, reticleR * 2f),
+                                style = Stroke(width = 3f, cap = StrokeCap.Round)
+                            )
+                            drawArc(
+                                color = statusColor.copy(alpha = 0.48f),
+                                startAngle = reticleRotation + 180f,
+                                sweepAngle = 75f,
+                                useCenter = false,
+                                topLeft = Offset(center.x - reticleR, center.y - reticleR),
+                                size = Size(reticleR * 2f, reticleR * 2f),
+                                style = Stroke(width = 3f, cap = StrokeCap.Round)
+                            )
+                            if (smoothHitProgress > 0.02f) {
+                                val progressR = reticleR * 1.14f
+                                drawArc(
+                                    color = JarvisAuthorizedGreen,
+                                    startAngle = -90f,
+                                    sweepAngle = 360f * smoothHitProgress,
+                                    useCenter = false,
+                                    topLeft = Offset(center.x - progressR, center.y - progressR),
+                                    size = Size(progressR * 2f, progressR * 2f),
+                                    style = Stroke(width = 5f, cap = StrokeCap.Round)
+                                )
+                            }
+                        }
+
+                        // Ondas concêntricas expansivas no instante do desbloqueio facial
+                        val burst = unlockBurst.value
+                        if (securityState.isUnlocked && burst > 0f && burst < 1f) {
+                            val center = Offset(size.width / 2f, size.height / 2f)
+                            val maxR = maxOf(size.width, size.height) * 0.65f
+                            val waveAlpha = (1f - burst).coerceIn(0f, 1f)
+                            drawCircle(
+                                color = JarvisAuthorizedGreen.copy(alpha = waveAlpha * 0.65f),
+                                radius = maxR * burst,
+                                center = center,
+                                style = Stroke(width = 6f * (1f - burst * 0.6f))
+                            )
+                            val secondWave = ((burst - 0.16f) / 0.84f).coerceIn(0f, 1f)
+                            if (secondWave > 0f) {
+                                drawCircle(
+                                    color = accentColor.copy(alpha = (1f - secondWave) * 0.5f),
+                                    radius = maxR * 0.82f * secondWave,
+                                    center = center,
+                                    style = Stroke(width = 4f)
+                                )
+                            }
+                        }
+
                         val boxes = securityState.detectedBoxes
                         val labelPaint = Paint().apply {
                             color = android.graphics.Color.rgb(15, 15, 15)
@@ -310,6 +537,79 @@ fun JarvisFaceSecurityWindow(
                                 left + 10f,
                                 barTop + barH - 10f,
                                 labelPaint
+                            )
+                        }
+                    }
+
+                    // Selo biométrico animado ao confirmar desbloqueio facial
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showUnlockCelebration && securityState.isUnlocked,
+                        enter = fadeIn(tween(220)) + scaleIn(
+                            initialScale = 0.72f,
+                            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy)
+                        ),
+                        exit = fadeOut(tween(380)) + scaleOut(targetScale = 1.08f, animationSpec = tween(380)),
+                        modifier = Modifier.align(Alignment.Center)
+                    ) {
+                        val checkProgress = ((unlockBurst.value - 0.12f) / 0.55f).coerceIn(0f, 1f)
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(Color.Black.copy(alpha = 0.78f))
+                                .border(1.5.dp, JarvisAuthorizedGreen.copy(alpha = 0.85f), RoundedCornerShape(22.dp))
+                                .padding(horizontal = 22.dp, vertical = 16.dp)
+                                .testTag("face_unlock_celebration_badge")
+                        ) {
+                            Box(
+                                modifier = Modifier.size(56.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    drawCircle(
+                                        color = JarvisAuthorizedGreen.copy(alpha = 0.22f)
+                                    )
+                                    drawArc(
+                                        color = JarvisAuthorizedGreen,
+                                        startAngle = -90f,
+                                        sweepAngle = 360f * unlockBurst.value.coerceIn(0f, 1f),
+                                        useCenter = false,
+                                        style = Stroke(width = 5f, cap = StrokeCap.Round)
+                                    )
+                                    val checkPath = Path().apply {
+                                        moveTo(size.width * 0.27f, size.height * 0.52f)
+                                        lineTo(size.width * 0.44f, size.height * 0.68f)
+                                        lineTo(size.width * 0.74f, size.height * 0.35f)
+                                    }
+                                    val partial = Path()
+                                    PathMeasure().apply {
+                                        setPath(checkPath, false)
+                                        getSegment(0f, length * checkProgress, partial, true)
+                                    }
+                                    drawPath(
+                                        path = partial,
+                                        color = JarvisAuthorizedGreen,
+                                        style = Stroke(
+                                            width = 6f,
+                                            cap = StrokeCap.Round,
+                                            join = StrokeJoin.Round
+                                        )
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "DESBLOQUEADO",
+                                fontFamily = SpaceGroteskFontFamily,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = JarvisAuthorizedGreen,
+                                letterSpacing = 1.5.sp
+                            )
+                            Text(
+                                text = "Bem-vindo, ${securityState.userName}",
+                                fontSize = 12.sp,
+                                color = Color.White
                             )
                         }
                     }
@@ -540,13 +840,14 @@ fun JarvisFaceSecurityWindow(
                     )
                 }
 
-                // Painel de Resposta J.A.R.V.I.S. (Gemini Flash gratuito chamado só após desbloqueio/comando)
+                // Painel de Resposta Dinâmica do Assistente (Gemini Flash gratuito chamado só após desbloqueio/comando)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
                         .background(CyberBlack.copy(alpha = 0.85f))
                         .border(1.dp, statusColor.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                        .animateContentSize(animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -555,7 +856,7 @@ fun JarvisFaceSecurityWindow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "[J.A.R.V.I.S.]",
+                            text = "[${resolvedAssistantName.uppercase()}]",
                             fontFamily = SpaceGroteskFontFamily,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -610,7 +911,7 @@ fun JarvisFaceSecurityWindow(
                     if (commandDraft.isEmpty()) {
                         Text(
                             text = if (securityState.isUnlocked) {
-                                "Mandar comando para o J.A.R.V.I.S...."
+                                "Mandar comando para $resolvedAssistantName..."
                             } else {
                                 "Sistema bloqueado. Confirme seu rosto primeiro."
                             },

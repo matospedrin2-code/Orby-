@@ -3,9 +3,10 @@ package com.example.ai
 import android.text.Html
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -14,6 +15,7 @@ import org.xmlpull.v1.XmlPullParserFactory
 import java.io.StringReader
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "InAppWebSearch"
@@ -28,18 +30,19 @@ data class WebSearchResultItem(
 /**
  * Motor de Busca Web Multi-Fonte Gratuito dentro do próprio ORBOS.
  * Combina DuckDuckGo Web (HTML/Lite) + Google News RSS (PT-BR) + Wikipedia PT/EN + DuckDuckGo Instant Answer
- * em paralelo para trazer resultados reais da internet para qualquer assunto ou notícia atual.
+ * em paralelo com limite rígido de latência para respostas ultrarrápidas.
  */
 object InAppWebSearchEngine {
 
     private const val BROWSER_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-    private const val WIKI_USER_AGENT = "OrbyAssistant/2.0 (Android; https://orbos.app)"
+    private const val WIKI_USER_AGENT = "VorqenAssistant/2.0 (Android; https://vorqen.app)"
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(7, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(2200, TimeUnit.MILLISECONDS)
+            .readTimeout(3000, TimeUnit.MILLISECONDS)
+            .callTimeout(3600, TimeUnit.MILLISECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -49,32 +52,38 @@ object InAppWebSearchEngine {
         val clean = WikipediaWebSearch.cleanSearchQuery(query).ifBlank { query.trim() }
         if (clean.isBlank()) return@withContext emptyList()
 
-        coroutineScope {
-            val ddgHtmlDeferred = async { searchDuckDuckGoHtml(clean) }
-            val ddgInstantDeferred = async { searchDuckDuckGoInstant(clean) }
-            val wikiPtDeferred = async { searchWikipedia(clean, "pt") }
-            val newsDeferred = async { searchGoogleNewsRss(clean) }
+        val ddgInstantList = ConcurrentLinkedQueue<WebSearchResultItem>()
+        val wikiPtList = ConcurrentLinkedQueue<WebSearchResultItem>()
+        val newsList = ConcurrentLinkedQueue<WebSearchResultItem>()
+        val ddgHtmlList = ConcurrentLinkedQueue<WebSearchResultItem>()
 
-            val ddgHtml = ddgHtmlDeferred.await()
-            val ddgInstant = ddgInstantDeferred.await()
-            val wikiPt = wikiPtDeferred.await()
-            val news = newsDeferred.await()
+        // Dispara todas as fontes em paralelo e retorna em até 2,2s o melhor conjunto já obtido
+        withTimeoutOrNull(2200L) {
+            val jobs = listOf(
+                launch { ddgInstantList.addAll(searchDuckDuckGoInstant(clean)) },
+                launch { wikiPtList.addAll(searchWikipedia(clean, "pt")) },
+                launch { newsList.addAll(searchGoogleNewsRss(clean)) },
+                launch { ddgHtmlList.addAll(searchDuckDuckGoHtml(clean)) }
+            )
+            jobs.joinAll()
+        }
 
-            val merged = mutableListOf<WebSearchResultItem>()
-            merged.addAll(ddgInstant)
-            merged.addAll(ddgHtml)
-            merged.addAll(wikiPt)
-            merged.addAll(news)
+        val merged = mutableListOf<WebSearchResultItem>()
+        merged.addAll(ddgInstantList)
+        merged.addAll(ddgHtmlList)
+        merged.addAll(wikiPtList)
+        merged.addAll(newsList)
 
-            if (merged.isEmpty()) {
+        if (merged.isEmpty()) {
+            withTimeoutOrNull(1800L) {
                 merged.addAll(searchWikipedia(clean, "en"))
             }
-
-            merged
-                .filter { it.title.isNotBlank() && it.snippet.isNotBlank() }
-                .distinctBy { it.title.lowercase().take(48) }
-                .take(6)
         }
+
+        merged
+            .filter { it.title.isNotBlank() && it.snippet.isNotBlank() }
+            .distinctBy { it.title.lowercase().take(48) }
+            .take(6)
     }
 
     private fun searchDuckDuckGoHtml(query: String): List<WebSearchResultItem> {

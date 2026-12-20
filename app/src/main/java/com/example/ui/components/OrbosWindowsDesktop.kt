@@ -1010,6 +1010,7 @@ fun OrbosStartMenuModal(
     installedApps: List<InstalledAppInfo>,
     isLauncherModeEnabled: Boolean,
     isDefaultLauncher: Boolean,
+    activeAssistantName: String = "Orby",
     accentColor: Color,
     onOpenChatSearch: () -> Unit,
     onOpenMusicPlayer: () -> Unit,
@@ -1118,7 +1119,7 @@ fun OrbosStartMenuModal(
                     onDismiss()
                     onOpenMusicPlayer()
                 }
-                StartProgramTile(Icons.Default.Shield, "Face J.A.R.V.I.S.", Color(0xFF00FF78)) {
+                StartProgramTile(Icons.Default.Shield, "Face $activeAssistantName", Color(0xFF00FF78)) {
                     onDismiss()
                     onOpenJarvisSecurity()
                 }
